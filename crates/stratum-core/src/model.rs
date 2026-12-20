@@ -12,6 +12,23 @@ pub enum Theme {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    PreRelease,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Palette {
+    #[default]
+    Ocean,
+    Graphite,
+    Emerald,
+    Indigo,
+    Neutral,
+}
+
 /// Concurrency and rate limits use `None` for unlimited. Timeouts are positive,
 /// even while smart queueing is disabled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +44,11 @@ pub struct Settings {
     pub upload_kib_per_sec: Option<NonZeroU32>,
     pub default_directory: Option<String>,
     pub theme: Theme,
+    pub palette: Palette,
+    pub show_card: bool,
+    pub minimize_to_tray: bool,
+    pub update_channel: UpdateChannel,
+    pub check_updates: bool,
     pub animations: bool,
     pub piece_map: bool,
 }
@@ -44,6 +66,11 @@ impl Default for Settings {
             upload_kib_per_sec: None,
             default_directory: None,
             theme: Theme::System,
+            palette: Palette::Ocean,
+            show_card: false,
+            minimize_to_tray: false,
+            update_channel: UpdateChannel::Stable,
+            check_updates: true,
             animations: true,
             piece_map: true,
         }
@@ -204,6 +231,10 @@ pub enum Input {
 
 #[derive(Clone, Debug)]
 pub enum Report {
+    /// Local verification is outside the network idle timeout.
+    Checking,
+    /// Reconcile persisted progress with verified, incomplete on-disk data.
+    VerifiedIncomplete { downloaded: u64 },
     /// Absolute useful bytes, not a delta or a heartbeat.
     Progress { downloaded: u64 },
     /// Selected files verified. The same run can now seed until stopped.

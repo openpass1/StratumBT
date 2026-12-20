@@ -118,6 +118,14 @@ impl State {
                 };
                 let run = entry.run.as_mut().expect("matched an existing run");
                 match report {
+                    Report::Checking if !run.stopping => run.last_data = now,
+                    Report::VerifiedIncomplete { downloaded } if !run.stopping => {
+                        entry.job.complete = false;
+                        entry.job.downloaded = downloaded;
+                        run.last_data = now;
+                        // A former seed needs a download slot before it can
+                        // connect to peers again. Reconcile will restart it.
+                    }
                     Report::Stopped if run.stopping => entry.run = None,
                     Report::Failed(reason) => {
                         if !run.stopping {

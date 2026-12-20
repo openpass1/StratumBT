@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/stratum-core"]
+members = ["crates/stratum-core", "crates/stratum-desktop"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-alpha.1"
 edition = "2024"
 publish = false
 

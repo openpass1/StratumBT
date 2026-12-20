@@ -315,3 +315,22 @@ fn invalid_inputs_have_no_effect() {
     assert_eq!(q.entries().len(), 1);
     assert_eq!(entry(&q, "a").status(), Status::Downloading);
 }
+
+#[test]
+fn checking_is_not_idle_and_a_damaged_seed_must_get_a_slot() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.apply(200, Report(a, Checking)).unwrap();
+    assert!(q.apply(201, Tick).unwrap().is_empty());
+    q.apply(202, Report(a, Completed { downloaded: 100 }))
+        .unwrap();
+    let b = run(&q, "b");
+    let effects = q
+        .apply(203, Report(a, VerifiedIncomplete { downloaded: 30 }))
+        .unwrap();
+    assert!(effects.contains(&Effect::Stop { run: a }));
+    assert!(effects.contains(&Effect::Stop { run: b }));
+    assert_eq!(entry(&q, "a").downloaded(), 30);
+    assert!(q.apply(204, Report(a, Stopped)).unwrap().is_empty());
+    assert_eq!(started(&q.apply(205, Report(b, Stopped)).unwrap()), ["a"]);
+}
