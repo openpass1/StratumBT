@@ -18,6 +18,13 @@ pub trait FileIo {
         Ok(())
     }
 
+    /// Revalidate the identity of previously checked files when replacing
+    /// a failed peer group. Hosts that permit external changes must reject
+    /// stale data here. This runs on the disk owner with no pending writes.
+    fn validate_cached(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write(&self, id: u32, offset: u64, data: &[u8]) -> io::Result<()>;
 }

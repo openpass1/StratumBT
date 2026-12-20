@@ -195,7 +195,17 @@ pub trait Monitor: Send + Sync {
     fn candidates(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
+    /// A peer group stopped making progress. All of its sockets and
+    /// outstanding disk work have been drained before this notification.
     fn exhausted(&self) {}
+    /// Opt in to reconnecting without a new disk scan. The first loss
+    /// (and the first after verified progress) has failures=1. Return None
+    /// to propagate the last network error. Storage errors never retry.
+    fn retry_delay(&self, _failures: u32) -> Option<Duration> {
+        None
+    }
+    /// A valid handshake makes a PEX candidate eligible for later retries.
+    fn peer_connected(&self, _address: SocketAddr) {}
     fn peers(&self, _peers: &[Peer]) {}
     fn can_request(&self) -> bool {
         true

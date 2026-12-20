@@ -2,6 +2,8 @@
 //! check, downloading and serving. No network activity during a local check.
 mod discovery;
 mod disk;
+#[cfg(test)]
+mod reconnect;
 mod seed;
 mod state;
 
@@ -162,7 +164,7 @@ impl Session {
                     &torrent,
                     listener,
                     &layout,
-                    &Disk(storage),
+                    &Disk(storage, shared.stop.clone()),
                     &shared,
                     rx,
                 );
@@ -290,59 +292,39 @@ fn run(
                     thread::sleep(Duration::from_millis(25));
                 }
             })?;
-        let mut backoff = Duration::from_secs(1);
-        let result = loop {
-            if state.stopped() {
-                return Ok(());
+        let mut checking = true;
+        let mut published = None::<Instant>;
+        let result = v1.download_storage(&[], layout, disk, &options, |p| {
+            let checked = checking && !p.checking;
+            let done = p.selected_bytes == p.verified_bytes;
+            if !p.checking {
+                state
+                    .left
+                    .store(length - p.verified_piece_bytes, Ordering::Release);
             }
-            let mut checking = true;
-            let mut published = None::<Instant>;
-            let before = state.verified.load(Ordering::Relaxed);
-            state.exhausted.store(false, Ordering::Release);
-            let result = v1.download_storage(&[], layout, disk, &options, |p| {
-                let checked = checking && !p.checking;
-                let done = p.selected_bytes == p.verified_bytes;
-                if !p.checking {
-                    state
-                        .left
-                        .store(length - p.verified_piece_bytes, Ordering::Release);
-                }
-                if checked
-                    || done
-                    || published.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
-                {
-                    state.progress(p);
-                    published = Some(Instant::now());
-                }
-                if checked && !done {
-                    // Hold the checked state on the same thread, acquiring
-                    // the scheduler's slot before any tracker or peer request.
-                    if !state.started.load(Ordering::Acquire) {
-                        state.phase(Phase::Ready, false);
-                        if rx.recv().is_err() {
-                            state.stop.store(true, Ordering::Release);
-                        }
+            if checked
+                || done
+                || published.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
+            {
+                state.progress(p);
+                published = Some(Instant::now());
+            }
+            if checked && !done {
+                // Hold the checked state on the same thread, acquiring
+                // the scheduler's slot before any tracker or peer request.
+                if !state.started.load(Ordering::Acquire) {
+                    state.phase(Phase::Ready, false);
+                    if rx.recv().is_err() {
+                        state.stop.store(true, Ordering::Release);
                     }
-                    state.wait_candidates();
                 }
-                checking = p.checking;
-            });
-            if state.stopped() {
-                return Ok(());
+                state.wait_candidates();
             }
-            if !state.exhausted.load(Ordering::Acquire) {
-                break result?;
-            }
-            // Only a drained swarm can retry. A disk/permission error must
-            // fail the task. Recheck all partial data before the next attempt.
-            if state.verified.load(Ordering::Relaxed) > before {
-                backoff = Duration::from_secs(1);
-            }
-            if rx.recv_timeout(backoff).is_ok() {
-                return Ok(());
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(60));
-        };
+            checking = p.checking;
+        })?;
+        if state.stopped() {
+            return Ok(());
+        }
         // Finish write handles in the scheduler before permitting reads
         // from incoming peers. A completed check may have had no download.
         state.phase(Phase::Ready, true);

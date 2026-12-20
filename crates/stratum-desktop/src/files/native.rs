@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Error, ErrorKind},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,7 +16,9 @@ use librqbit::storage::filesystem::OurFileExt;
 use shardis_libtorrent::Storage;
 use stratum_core::Torrent;
 
-use super::{Stamp, WriteLog, check_directory, inspect_file, prepare_storage, read_stamp};
+use super::{
+    Stamp, WriteLog, attributes, check_directory, inspect_file, prepare_storage, read_stamp,
+};
 use crate::{
     handles::{HandleControl, Handles},
     metainfo::Meta,
@@ -104,6 +109,25 @@ impl Storage for Native {
     fn layout(&self) -> Vec<(u32, u64)> {
         self.layout.clone()
     }
+    fn validate_cached(&self, stop: &AtomicBool) -> Result<()> {
+        // The layout is immutable. Release the close/finish barrier between
+        // files, then use the current access mode when reacquiring it.
+        for &(id, _) in &self.layout {
+            if stop.load(Ordering::Acquire) {
+                return Err(Error::from(ErrorKind::Interrupted).into());
+            }
+            self.with_files(|files| {
+                let slot = files.slots.get(&id).context("Неизвестный индекс файла")?;
+                slot.validate_cached().with_context(|| {
+                    format!(
+                        "Не удалось подтвердить состояние файла при смене пиров — {}",
+                        slot.path.display()
+                    )
+                })
+            })?;
+        }
+        Ok(())
+    }
     fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.with_files(|files| files.slot(file, offset, buf.len())?.read(offset, buf))
     }
@@ -128,7 +152,7 @@ impl Storage for Native {
                     return Ok(());
                 }
             }
-            slot.writer(offset)?.pwrite_all(offset, data)?;
+            slot.write(offset, data)?;
             record(guard.as_deref(), file)
         })
     }
@@ -194,6 +218,41 @@ fn active_options(write: bool) -> OpenOptions {
 }
 
 impl Slot {
+    // Called at the reconnect barrier with no outstanding disk operations.
+    // Follow the authorized path again, even when a handle is still open:
+    // on some systems it may now point to an unlinked file.
+    fn validate_cached(&self) -> Result<()> {
+        let Some(expected) = &self.expected else {
+            // Unallocated scratch contains no cached bytes. Its first write
+            // still requires an exclusive create.
+            return Ok(());
+        };
+        check_directory(self.path.parent().context("У файла нет папки")?)?;
+        ensure!(
+            attributes(&self.path)?.is_some_and(|attr| attr.is_file()),
+            "Файл отсутствует"
+        );
+        let writing = matches!(self.access, Access::Writing { .. });
+        let file = if writing {
+            // A second read handle must allow our existing Windows writer.
+            File::open(&self.path)?
+        } else {
+            // Briefly exclude live editors whose LastWriteTime may still
+            // be stale. Verified files stay unlocked between checks.
+            active_options(false).open(&self.path)?
+        };
+        let current = read_stamp(&self.path, &file.metadata()?, Some(&file))?;
+        let unchanged = if cfg!(windows) && writing {
+            // The writer already denies external writes and renames. Windows
+            // may defer its own LastWriteTime until this handle is closed.
+            expected.same_file(&current) && expected.size == current.size
+        } else {
+            expected == &current
+        };
+        ensure!(unchanged, "Файл изменился после проверки");
+        Ok(())
+    }
+
     fn checked_open(&self, write: bool) -> Result<File> {
         let file = if matches!(self.access, Access::Verified) {
             File::open(&self.path)?
@@ -229,6 +288,22 @@ impl Slot {
             Access::Verified => self.checked_open(false)?.pread_exact(offset, buf),
             Access::Idle => unreachable!(),
         }
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        let file = self.writer(offset)?;
+        file.pwrite_all(offset, data)?;
+        #[cfg(not(windows))]
+        let modified = file.metadata()?.modified()?;
+        let expected = self.expected.as_mut().context("Нет сведений о файле")?;
+        // Account for our own successful random writes, including sparse
+        // scratch tails. Existing oversized targets are trimmed only at finish.
+        expected.size = expected.size.max(offset + data.len() as u64);
+        #[cfg(not(windows))]
+        {
+            expected.modified = modified;
+        }
+        Ok(())
     }
 
     fn writer(&mut self, offset: u64) -> Result<&File> {
@@ -322,4 +397,90 @@ fn mark_sparse(file: &File) -> bool {
 #[cfg(not(windows))]
 fn mark_sparse(_file: &File) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, time::Duration};
+
+    fn partial(path: &Path) -> Result<Slot> {
+        fs::write(path, b"ab")?;
+        Ok(Slot {
+            expected: inspect_file(path)?,
+            path: path.into(),
+            selected: true,
+            size: 6,
+            access: Access::Idle,
+        })
+    }
+
+    #[test]
+    fn reconnect_accepts_own_partial_writes_then_detects_missing_or_replaced_files() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("part");
+        let mut slot = partial(&path)?;
+        slot.read(0, &mut [0; 2])?;
+        slot.validate_cached()?;
+        slot.write(4, b"ef")?;
+        slot.validate_cached()?;
+        slot.write(2, b"cd")?;
+        slot.validate_cached()?;
+        slot.finish(0, None)?;
+        slot.validate_cached()?;
+        assert_eq!(fs::read(&path)?, b"abcdef");
+
+        // A fresh object can have the same size, contents and write time.
+        let modified = path.metadata()?.modified()?;
+        fs::rename(&path, home.path().join("old"))?;
+        assert!(slot.validate_cached().is_err());
+        fs::write(&path, b"abcdef")?;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        assert!(slot.validate_cached().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_rejects_same_length_edits_to_a_finished_file() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("part");
+        let mut slot = partial(&path)?;
+        slot.write(2, b"cdef")?;
+        slot.finish(0, None)?;
+        slot.validate_cached()?;
+        let modified = path.metadata()?.modified()?;
+        {
+            let editor = OpenOptions::new().write(true).open(&path)?;
+            #[cfg(windows)]
+            assert!(slot.validate_cached().is_err());
+            editor.pwrite_all(0, b"!")?;
+            // Remain deterministic on filesystems with coarse timestamps.
+            editor.set_modified(modified + Duration::from_secs(60))?;
+        }
+        assert!(slot.validate_cached().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_checks_paths_even_when_an_old_descriptor_remains_valid() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        for (i, writer) in [false, true].into_iter().enumerate() {
+            let path = home.path().join(format!("part{i}"));
+            let mut slot = partial(&path)?;
+            if writer {
+                slot.write(2, b"cd")?;
+            } else {
+                slot.read(0, &mut [0; 2])?;
+            }
+            slot.validate_cached()?;
+            fs::rename(&path, home.path().join(format!("saved{i}")))?;
+            fs::write(&path, if writer { b"abcd".as_slice() } else { b"ab" })?;
+            assert!(slot.validate_cached().is_err());
+        }
+        Ok(())
+    }
 }

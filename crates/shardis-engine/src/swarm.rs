@@ -32,6 +32,34 @@ use super::{V1, Verified, codec, invalid};
 // One contributor bit per connection in Session.
 const MAX_PEERS: usize = u32::BITS as usize;
 
+// Bound the scan as well as the socket count. A stale, denied or duplicate
+// candidate must not consume one of the group's 32 actual connection slots.
+fn extend_candidates(
+    net: &Network,
+    known: &mut Vec<SocketAddr>,
+    offers: Vec<SocketAddr>,
+    batch: usize,
+) {
+    let end = (known.len() + batch).min(MAX_PEERS);
+    for addr in offers.into_iter().take(256) {
+        if known.len() >= end {
+            break;
+        }
+        if net.scope.allows(addr)
+            && net
+                .monitor
+                .as_ref()
+                .is_none_or(|m| m.allows_candidate(addr))
+            && !known.iter().any(|old| {
+                *old == addr
+                    || (net.scope == crate::network::Scope::Public && old.ip() == addr.ip())
+            })
+        {
+            known.push(addr);
+        }
+    }
+}
+
 /// Limits for a single transfer (loopback by default). Set `stop` to true to interrupt a
 /// running call. Always wait for its return before reusing the files.
 #[derive(Clone, Debug)]
@@ -99,9 +127,12 @@ pub struct SwarmStats {
     pub reused_bytes: u64,
     /// Includes boundary bytes, late replies and retries.
     pub network_bytes: u64,
-    /// Initial addresses followed by additional peers discovered during exchange.
+    /// Number of successfully started replacement groups in this run.
+    pub reconnections: u32,
+    /// Initial addresses and additional peers in the latest group. Keep
+    /// this bounded even when a download outlives thousands of connections.
     pub addresses: Vec<SocketAddr>,
-    /// Received payload in the order of `addresses`.
+    /// Received payload for this group in the order of `addresses`.
     pub by_peer: Vec<u64>,
     pub hash_failures: u32,
     pub peak_disk_jobs: usize,
@@ -290,6 +321,14 @@ impl<'a> V1<'a> {
         }
         for (i, &peer) in peers.iter().enumerate() {
             options.network.scope.check(peer)?;
+            if options
+                .network
+                .monitor
+                .as_ref()
+                .is_some_and(|m| !m.allows_candidate(peer))
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             if peer.port() == 0 || peers[..i].contains(&peer) {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
@@ -341,20 +380,22 @@ impl<'a> V1<'a> {
         clock.check()?;
         if !check_only && stats.reused_bytes < stats.selected_bytes {
             let initial;
+            // Only download_storage has a discovery phase. Empty address
+            // lists in the file APIs are explicitly offline verification.
             let peers = if peers.is_empty()
+                && matches!(storage, disk::Target::Host { .. })
                 && let Some(monitor) = &options.network.monitor
             {
-                initial = monitor.candidates();
-                if initial.len() > MAX_PEERS {
-                    return Err(ErrorKind::InvalidInput.into());
-                }
-                for (i, &peer) in initial.iter().enumerate() {
-                    options.network.scope.check(peer)?;
-                    if initial[..i].contains(&peer) {
-                        return Err(ErrorKind::InvalidInput.into());
-                    }
-                }
-                stats.by_peer.resize(initial.len(), 0);
+                initial = {
+                    let mut addresses = Vec::new();
+                    extend_candidates(
+                        &options.network,
+                        &mut addresses,
+                        monitor.candidates(),
+                        MAX_PEERS,
+                    );
+                    addresses
+                };
                 &initial[..]
             } else {
                 peers

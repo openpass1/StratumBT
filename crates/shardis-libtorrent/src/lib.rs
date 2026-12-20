@@ -13,7 +13,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{self, NonNull},
     slice,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -26,6 +26,11 @@ pub trait Storage: Send + Sync + 'static {
     fn info_hash(&self) -> String;
     /// (File index, length) of each non-padding file in torrent order.
     fn layout(&self) -> Vec<(u32, u64)>;
+    /// Validate cached piece identities before a host resumes with new peers.
+    /// The libtorrent adapter does not reuse this host-side piece cache.
+    fn validate_cached(&self, _stop: &AtomicBool) -> Result<()> {
+        Ok(())
+    }
     /// Must fill the exact range or return an error.
     fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<()>;
     /// Must write the exact range or return an error.

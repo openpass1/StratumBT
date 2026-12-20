@@ -77,7 +77,6 @@ struct Latest {
 pub(super) struct State {
     pub stop: Arc<AtomicBool>,
     pub started: AtomicBool,
-    pub exhausted: AtomicBool,
     pub downloaded: AtomicU64,
     pub uploaded: AtomicU64,
     pub left: AtomicU64,
@@ -88,7 +87,6 @@ pub(super) struct State {
     // The engine caps each piece at 4 MiB or 256 blocks. Count a block
     // towards the idle deadline at most once across corrupt retries.
     received: Mutex<HashMap<u32, [u64; 4]>>,
-    pub verified: AtomicU64,
     limits: Arc<Limits>,
     latest: Mutex<Latest>,
 }
@@ -98,7 +96,6 @@ impl State {
         Self {
             stop: Arc::default(),
             started: false.into(),
-            exhausted: false.into(),
             downloaded: 0.into(),
             uploaded: 0.into(),
             left: length.into(),
@@ -107,7 +104,6 @@ impl State {
             candidates: Mutex::default(),
             quarantine: Mutex::default(),
             received: Mutex::default(),
-            verified: 0.into(),
             limits,
             latest: Mutex::new(Latest {
                 stats: Snapshot {
@@ -214,7 +210,6 @@ impl State {
         last.stats.progress_bytes = p.verified_bytes;
         last.have.clone_from(&p.have);
         if !p.checking {
-            self.verified.store(p.verified_bytes, Ordering::Relaxed);
             self.received
                 .lock()
                 .unwrap()
@@ -222,18 +217,29 @@ impl State {
         }
     }
     pub fn extend(&self, addrs: &[SocketAddr]) {
+        self.remember(addrs, true);
+    }
+    fn remember(&self, addrs: &[SocketAddr], refresh: bool) {
         let mut candidates = self.candidates.lock().unwrap();
         for &addr in addrs {
-            if self.scope.allows(addr)
-                && !candidates
-                    .iter()
-                    .any(|a| *a == addr || (self.scope == Scope::Public && a.ip() == addr.ip()))
-            {
-                if candidates.len() == 256 {
-                    candidates.remove(0);
-                }
-                candidates.push(addr);
+            if !self.scope.allows(addr) {
+                continue;
             }
+            if let Some(previous) = candidates
+                .iter_mut()
+                .find(|old| **old == addr || (self.scope == Scope::Public && old.ip() == addr.ip()))
+            {
+                // A tracker or DHT can report a restarted peer's new port.
+                // A late handshake from an earlier group must not undo it.
+                if refresh {
+                    *previous = addr;
+                }
+                continue;
+            }
+            if candidates.len() == 256 {
+                candidates.remove(0);
+            }
+            candidates.push(addr);
         }
         self.latest.lock().unwrap().stats.discovered = candidates.len() as u32;
     }
@@ -315,8 +321,13 @@ impl Monitor for State {
         }
         bad.insert(source, Instant::now() + Duration::from_secs(300));
     }
-    fn exhausted(&self) {
-        self.exhausted.store(true, Ordering::Release);
+    fn retry_delay(&self, failures: u32) -> Option<Duration> {
+        Some(Duration::from_secs(
+            (1u64 << failures.saturating_sub(1).min(6)).min(60),
+        ))
+    }
+    fn peer_connected(&self, address: SocketAddr) {
+        self.remember(&[address], false);
     }
     fn peers(&self, peers: &[network::Peer]) {
         self.latest.lock().unwrap().sources = peers.to_vec();
@@ -410,4 +421,26 @@ fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
         ..block
     });
     assert!(state.activity.load(Ordering::Acquire));
+}
+
+#[test]
+fn refreshed_ports_and_connected_pex_peers_survive_group_rotation() {
+    // No sockets or DNS are opened here.
+    let state = State::new(Scope::Public, Arc::default(), 64);
+    let first = SocketAddr::from(([1, 1, 1, 1], 8080));
+    let changed = SocketAddr::from(([1, 1, 1, 1], 8181));
+    let pex = SocketAddr::from(([8, 8, 8, 8], 9090));
+    state.extend(&[first]);
+    state.peer_connected(pex);
+    state.extend(&[changed]);
+    state.peer_connected(first);
+    state.peer_connected(SocketAddr::from(([127, 0, 0, 1], 22)));
+    state.peers(&[]);
+    assert_eq!(state.candidates(), [changed, pex]);
+    state.corrupt(pex);
+    state.peer_connected(pex);
+    assert_eq!(state.candidates(), [changed]);
+    assert_eq!(state.retry_delay(1), Some(Duration::from_secs(1)));
+    assert_eq!(state.retry_delay(2), Some(Duration::from_secs(2)));
+    assert_eq!(state.retry_delay(u32::MAX), Some(Duration::from_secs(60)));
 }

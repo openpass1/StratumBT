@@ -1,9 +1,15 @@
 //! Reuse the desktop's authorized storage plan and handle lifetime barrier.
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use shardis_engine::storage::FileIo;
 
-pub(super) struct Disk(pub(super) Arc<dyn shardis_libtorrent::Storage>);
+pub(super) struct Disk(
+    pub(super) Arc<dyn shardis_libtorrent::Storage>,
+    pub(super) Arc<AtomicBool>,
+);
 
 fn failure(error: anyhow::Error) -> io::Error {
     // A missing range is recoverable during the initial piece check.
@@ -23,6 +29,10 @@ impl FileIo for Disk {
             ));
         }
         Ok(())
+    }
+
+    fn validate_cached(&self) -> io::Result<()> {
+        self.0.validate_cached(&self.1).map_err(failure)
     }
 
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -72,8 +82,15 @@ mod tests {
         let layout = Layout::new(&parsed.info, &storage.layout(), &plan.torrent.files)?;
         let torrent = parsed.info.torrent()?;
         let opts = SwarmOptions::default();
-        let disk = Disk(storage);
+        let disk = Disk(storage, opts.stop.clone());
         assert!(disk.check_torrent(&"0".repeat(40)).is_err());
+        disk.validate_cached()?;
+        opts.stop.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            disk.validate_cached().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        opts.stop.store(false, std::sync::atomic::Ordering::Release);
         assert_eq!(
             torrent
                 .check_storage(&layout, &disk, &opts, |_| {})?
@@ -84,17 +101,21 @@ mod tests {
         disk.write(0, 0, b"ok")?;
         assert!(disk.write(1, 0, b"!").is_err());
         disk.write(2, 0, b"data")?;
+        disk.validate_cached()?;
         let checked = torrent.check_storage(&layout, &disk, &opts, |_| {})?;
         assert_eq!(checked.stats.reused_bytes, 2);
         handles.finish_verified(true, &[2, 0, 0])?;
+        disk.validate_cached()?;
         assert_eq!(fs::read(&untouched)?, b"mine");
         let scratch = Path::new(&plan.torrent.source).with_extension("parts");
         assert_eq!(fs::read(scratch.join("2"))?, b"data");
         let first = root.join("one.dat");
         fs::rename(&first, root.join("saved.dat"))?;
         fs::write(&first, b"my")?;
+        assert!(disk.validate_cached().is_err());
         assert!(disk.read(0, 0, &mut [0; 2]).is_err());
         handles.close();
+        assert!(disk.validate_cached().is_err());
         assert!(disk.read(2, 0, &mut [0; 4]).is_err());
         Ok(())
     }

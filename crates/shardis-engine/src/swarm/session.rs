@@ -29,6 +29,11 @@ use crate::{
 const NETWORK_QUEUE: usize = 32;
 const MAX_REQUESTS: usize = 64;
 
+enum Outcome {
+    Complete,
+    Exhausted(io::Error),
+}
+
 struct Peer {
     commands: mpsc::Sender<Command>,
     task: JoinHandle<()>,
@@ -44,9 +49,12 @@ pub(super) struct Session<'a> {
     have: &'a mut [bool],
     stats: &'a mut SwarmStats,
     remaining: u64,
-    // At most 32 distinct connections per run. A failed hash implicates no
+    // At most 32 distinct connections per group. A failed hash implicates no
     // individual contributor if more than one supplied blocks of the piece.
     contributors: Vec<u32>,
+    // Stored blocks survive a group change, but peer ids do not. Never
+    // attribute a mixed-generation checksum failure to one new source.
+    prior_sources: Vec<bool>,
     isolated: BTreeMap<u32, Option<usize>>,
     cursor: usize,
     last_error: Option<io::Error>,
@@ -61,6 +69,7 @@ impl<'a> Session<'a> {
             picker,
             peers: Vec::new(),
             contributors: vec![0; have.len()],
+            prior_sources: vec![false; have.len()],
             remaining: stats.selected_bytes - stats.reused_bytes,
             have,
             stats,
@@ -100,25 +109,11 @@ impl<'a> Session<'a> {
         meta: &V1<'_>,
         sender: &mpsc::Sender<(usize, Event)>,
     ) {
-        for addr in list.into_iter().take(8) {
-            if self.peers.len() >= super::MAX_PEERS {
-                break;
-            }
-            if self.network.scope.allows(addr)
-                && self
-                    .network
-                    .monitor
-                    .as_ref()
-                    .is_none_or(|m| m.allows_candidate(addr))
-                && !self.stats.addresses.iter().any(|old| {
-                    *old == addr
-                        || (self.network.scope == network::Scope::Public && old.ip() == addr.ip())
-                })
-            {
-                self.stats.addresses.push(addr);
-                self.stats.by_peer.push(0);
-                self.attach(addr, meta, sender);
-            }
+        let start = self.stats.addresses.len();
+        super::extend_candidates(&self.network, &mut self.stats.addresses, list, 8);
+        self.stats.by_peer.resize(self.stats.addresses.len(), 0);
+        for id in start..self.stats.addresses.len() {
+            self.attach(self.stats.addresses[id], meta, sender);
         }
     }
 
@@ -161,27 +156,112 @@ impl<'a> Session<'a> {
         addresses: &[SocketAddr],
         mut disk: Queue,
     ) -> io::Result<()> {
-        let (sender, mut events) = mpsc::channel(NETWORK_QUEUE);
         self.network = clock.options.network.clone();
-        self.stats.addresses = addresses.to_vec();
-        for &addr in addresses {
-            self.attach(addr, meta, &sender);
-        }
         let result = self
-            .transfer(clock, &mut disk, &mut events, meta, &sender)
+            .groups(meta, clock, addresses.to_vec(), &mut disk)
             .await;
-        drop(sender);
-        // Don't release the file owner until every socket task is gone.
         self.picker.stop();
-        if result.is_ok() {
+        result
+    }
+
+    async fn groups(
+        &mut self,
+        meta: &V1<'_>,
+        clock: &Clock<'_>,
+        mut addresses: Vec<SocketAddr>,
+        disk: &mut Queue,
+    ) -> io::Result<()> {
+        let mut failures = 0u32;
+        loop {
+            let before = self.remaining;
+            let reason = match self.group(meta, clock, addresses, disk).await? {
+                Outcome::Complete => return Ok(()),
+                Outcome::Exhausted(reason) => reason,
+            };
+            clock.check()?;
+            let Some(monitor) = self.network.monitor.clone() else {
+                return Err(reason);
+            };
+            monitor.exhausted();
+            failures = if self.remaining < before {
+                1
+            } else {
+                failures.saturating_add(1)
+            };
+            let Some(delay) = monitor.retry_delay(failures) else {
+                return Err(reason);
+            };
+
+            // A retry only replaces the network. The disk owner, checked
+            // pieces, accepted blocks, cancellation flag and deadline live
+            // across groups. No old socket can publish into the new channel.
+            let started = Instant::now();
+            addresses = loop {
+                clock.check()?;
+                if started.elapsed() >= delay {
+                    let mut unique = Vec::<SocketAddr>::new();
+                    super::extend_candidates(
+                        &self.network,
+                        &mut unique,
+                        monitor.candidates(),
+                        super::MAX_PEERS,
+                    );
+                    if !unique.is_empty() {
+                        break unique;
+                    }
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            };
+            clock.check()?;
+            disk.revalidate().await?;
+            clock.check()?;
+            self.stats.reconnections = self.stats.reconnections.saturating_add(1);
+        }
+    }
+
+    async fn group(
+        &mut self,
+        meta: &V1<'_>,
+        clock: &Clock<'_>,
+        addresses: Vec<SocketAddr>,
+        disk: &mut Queue,
+    ) -> io::Result<Outcome> {
+        let (sender, mut events) = mpsc::channel(NETWORK_QUEUE);
+        self.stats.addresses = addresses;
+        self.stats.by_peer = vec![0; self.stats.addresses.len()];
+        self.cursor = 0;
+        self.last_block = Instant::now();
+        self.last_error = None;
+        self.changed = false;
+        for i in 0..self.stats.addresses.len() {
+            self.attach(self.stats.addresses[i], meta, &sender);
+        }
+        let result = self.transfer(clock, disk, &mut events, meta, &sender).await;
+        drop(sender);
+        drop(events);
+        if matches!(result, Ok(Outcome::Complete)) {
             tokio::task::yield_now().await;
         }
-        for peer in self.peers.drain(..) {
+        for peer in &self.peers {
             peer.task.abort();
+        }
+        let rotate = matches!(result, Ok(Outcome::Exhausted(_)));
+        for (id, peer) in self.peers.drain(..).enumerate() {
             let _ = peer.task.await;
+            if rotate {
+                self.picker.disconnect(id);
+            }
         }
         if let Some(monitor) = &self.network.monitor {
             monitor.peers(&[]);
+        }
+        if rotate {
+            for (old, mask) in self.prior_sources.iter_mut().zip(&mut self.contributors) {
+                *old |= std::mem::take(mask) != 0;
+            }
+            for source in self.isolated.values_mut() {
+                *source = None;
+            }
         }
         result
     }
@@ -193,7 +273,7 @@ impl<'a> Session<'a> {
         events: &mut mpsc::Receiver<(usize, Event)>,
         meta: &V1<'_>,
         sender: &mpsc::Sender<(usize, Event)>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Outcome> {
         let start = Instant::now();
         let mut published = start;
         let request_ms = clock
@@ -242,12 +322,9 @@ impl<'a> Session<'a> {
                     .as_ref()
                     .is_some_and(|m| m.can_request());
             if (!active || stalled) && pending == 0 {
-                if let Some(monitor) = &self.network.monitor {
-                    monitor.exhausted();
-                }
-                return Err(self.last_error.take().unwrap_or_else(|| {
-                    io::Error::new(ErrorKind::UnexpectedEof, "no peers left for missing pieces")
-                }));
+                return Ok(Outcome::Exhausted(self.last_error.take().unwrap_or_else(
+                    || io::Error::new(ErrorKind::UnexpectedEof, "no peers left for missing pieces"),
+                )));
             }
             let can_read = active && pending < disk::CAPACITY;
             if can_read {
@@ -268,7 +345,13 @@ impl<'a> Session<'a> {
                     }
                     if !self.peers[id].closed {
                         match event{
-                            Event::Connected=>{self.peers[id].connected=true;self.changed=true;}
+                            Event::Connected=>{
+                                self.peers[id].connected=true;
+                                self.changed=true;
+                                if let Some(m)=&self.network.monitor {
+                                    m.peer_connected(self.stats.addresses[id]);
+                                }
+                            }
                             Event::Peers(list) if self.network.pex=>{
                                 self.discover(list,meta,sender);
                             }
@@ -283,7 +366,7 @@ impl<'a> Session<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(Outcome::Complete)
     }
 
     // One reservation per peer per pass. Both the total number of requests
@@ -411,6 +494,7 @@ impl<'a> Session<'a> {
 
     fn completed(&mut self, report: Done, disk: &mut Queue) -> io::Result<()> {
         match report {
+            Done::Revalidated => return Err(invalid("unexpected reconnect acknowledgement")),
             Done::Written(req) => {
                 if let Some(check) = self.picker.piece_mut(req.block.index).written(req) {
                     disk.check(check)?;
@@ -423,9 +507,10 @@ impl<'a> Session<'a> {
                     return Err(invalid("unexpected piece check completion"));
                 }
                 let sources = std::mem::take(&mut self.contributors[index as usize]);
+                let older = std::mem::take(&mut self.prior_sources[index as usize]);
                 if !valid {
                     self.stats.hash_failures += 1;
-                    if sources.count_ones() == 1 {
+                    if !older && sources.count_ones() == 1 {
                         if let Some(monitor) = &self.network.monitor {
                             monitor
                                 .corrupt(self.stats.addresses[sources.trailing_zeros() as usize]);

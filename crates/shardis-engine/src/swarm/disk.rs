@@ -110,11 +110,13 @@ impl Target<'_> {
 }
 
 enum Job {
+    Revalidate,
     Write(Request, Vec<u8>),
     Check(Check),
 }
 
 pub(super) enum Done {
+    Revalidated,
     Written(Request),
     Checked(Check, bool),
 }
@@ -164,6 +166,19 @@ impl Queue {
         self.send(Job::Check(check))
     }
 
+    pub async fn revalidate(&mut self) -> io::Result<()> {
+        if self.pending != 0 {
+            return Err(io::Error::other("pending disk jobs before reconnect"));
+        }
+        self.send(Job::Revalidate)?;
+        match self.next().await? {
+            Done::Revalidated => Ok(()),
+            _ => Err(io::Error::other(
+                "stale disk acknowledgement during reconnect",
+            )),
+        }
+    }
+
     pub async fn next(&mut self) -> io::Result<Done> {
         let result = self
             .reports
@@ -182,6 +197,13 @@ fn execute(
     buffer: &mut Buffer<'_>,
 ) -> io::Result<Done> {
     match job {
+        Job::Revalidate => {
+            if let Target::Host { layout, io, .. } = storage {
+                layout.validate(meta.info_hash, meta.length, *io)?;
+                io.validate_cached()?;
+            }
+            Ok(Done::Revalidated)
+        }
         Job::Write(req, data) => {
             storage.write(meta.offset(req.block), &data)?;
             Ok(Done::Written(req))

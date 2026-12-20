@@ -29,6 +29,30 @@ fn options() -> SwarmOptions {
     }
 }
 
+#[test]
+fn offline_disk_check_never_asks_the_monitor_for_peers() -> io::Result<()> {
+    struct Offline;
+    impl shardis_engine::network::Monitor for Offline {
+        fn candidates(&self) -> Vec<SocketAddr> {
+            panic!("empty file-API peer list must stay offline");
+        }
+    }
+
+    let mut opts = options();
+    opts.network.monitor = Some(std::sync::Arc::new(Offline));
+    let target = NamedTempFile::new()?;
+    let part = Part {
+        file: fs::File::open(target.path())?,
+        len: SIZE as u64,
+        selected: true,
+    };
+    let hashes = [[0; 20]];
+    let spec = V1::new(HASH, part.len, SIZE as u32, &hashes)?;
+    let error = spec.download_to_disk(&[], vec![part], &opts).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    Ok(())
+}
+
 fn download(
     peers: &[SocketAddr],
     expected: &[u8],
