@@ -237,6 +237,54 @@ fn disjoint_peers_must_both_receive_requests_before_either_replies() -> io::Resu
     Ok(())
 }
 
+#[test]
+fn invalid_swarm_is_rejected_before_opening_any_connection() -> io::Result<()> {
+    let output = NamedTempFile::new()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let valid = listener.local_addr()?;
+    let outside = SocketAddr::from(([192, 0, 2, 1], 1234));
+    let many: Vec<_> = (1..=33)
+        .map(|p| SocketAddr::from((Ipv4Addr::LOCALHOST, p)))
+        .collect();
+    let invalid = ErrorKind::InvalidInput;
+    for (peers, kind) in [
+        (vec![valid, outside], ErrorKind::PermissionDenied),
+        (vec![valid, valid], invalid),
+        (
+            vec![valid, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+            invalid,
+        ),
+        (many, invalid),
+    ] {
+        assert_eq!(
+            download(&peers, b"data", &output, &options())
+                .unwrap_err()
+                .kind(),
+            kind
+        );
+    }
+    let mut config = options();
+    config.request_timeout = Duration::ZERO;
+    assert_eq!(
+        download(&[valid], b"data", &output, &config)
+            .unwrap_err()
+            .kind(),
+        invalid
+    );
+    config = options();
+    config.stop.store(true, Ordering::Release);
+    assert_eq!(
+        download(&[valid], b"data", &output, &config)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Interrupted
+    );
+    listener.set_nonblocking(true)?;
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(output.as_file().metadata()?.len(), 0);
+    Ok(())
+}
+
 enum Fault {
     Disconnect,
     Silent,

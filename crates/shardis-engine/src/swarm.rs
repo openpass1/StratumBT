@@ -24,7 +24,8 @@ use crate::{
 
 use super::{V1, Verified, codec, invalid};
 
-const MAX_PEERS: usize = 32;
+// One contributor bit per connection in Session.
+const MAX_PEERS: usize = u32::BITS as usize;
 
 /// Limits for a single loopback transfer. Set `stop` to true to interrupt a
 /// running call. Always wait for its return before reusing the files.
@@ -93,8 +94,8 @@ impl<'a> V1<'a> {
     /// Each unselected file needs separate scratch storage for boundary bytes.
     /// This blocking lab API takes exclusively owned, already authorized files.
     /// Supply at most 32 distinct loopback endpoints, or none for an offline
-    /// check. An interrupted or failed run leaves all existing bytes in place
-    /// for the next check and never returns a seed.
+    /// check. A failed or interrupted run may have partially written files.
+    /// They must be checked again before any data is advertised.
     pub fn download_swarm(
         &self,
         peers: &[SocketAddr],

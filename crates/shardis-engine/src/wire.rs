@@ -42,11 +42,20 @@ pub struct V1<'a> {
 
 /// A bounded snapshot lets the caller release all file handles before serving.
 /// Only verified pieces are advertised, including on partial downloads.
-#[derive(Debug)]
 pub struct Verified<'a> {
     meta: V1<'a>,
     bytes: Vec<u8>,
     have: Vec<bool>,
+}
+
+// Do not dump user data (or a full 64 MiB snapshot) on a failed assertion.
+impl std::fmt::Debug for Verified<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("Verified")
+            .field("length", &self.meta.length)
+            .field("pieces", &self.have.iter().filter(|&&b| b).count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> V1<'a> {
@@ -235,6 +244,17 @@ impl Verified<'_> {
     /// Answer requests from a single accepted loopback connection until
     /// disinterest or disconnect. Returns payload bytes sent, including repeats.
     pub fn serve_one(&self, stream: TcpStream) -> io::Result<u64> {
+        self.serve_one_paced(stream, |_| Ok(()))
+    }
+
+    /// Like `serve_one`, but ask for an upload slot before sending each
+    /// validated block. The callback receives the payload length, may share
+    /// a budget across connections, and must return within the peer timeout.
+    pub fn serve_one_paced(
+        &self,
+        stream: TcpStream,
+        mut reserve: impl FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<u64> {
         let mut peer = Connection::accept(stream, &self.meta)?;
         peer.advertise(&self.have)?;
         let mut frame = vec![0; FRAME_CAPACITY];
@@ -252,6 +272,7 @@ impl Verified<'_> {
                     }
                     let start = self.meta.offset(b);
                     let block = &self.bytes[start..start + b.len as usize];
+                    reserve(b.len)?;
                     peer.send_block(b, block)?;
                     sent += u64::from(b.len);
                 }

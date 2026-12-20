@@ -36,6 +36,24 @@ pub(super) struct Queue {
     pending: usize,
 }
 
+// Returning an operation to this mailbox does not return its credit. The
+// coordinator releases it only when the corresponding report is consumed.
+struct Worker {
+    jobs: sync::Receiver<Job>,
+    reports: mpsc::Sender<io::Result<Done>>,
+}
+
+fn channel() -> (Queue, Worker) {
+    let (writer, jobs) = sync::sync_channel(CAPACITY);
+    let (reports, reader) = mpsc::channel(CAPACITY);
+    let queue = Queue {
+        jobs: writer,
+        reports: reader,
+        pending: 0,
+    };
+    (queue, Worker { jobs, reports })
+}
+
 impl Queue {
     pub fn pending(&self) -> usize {
         self.pending
@@ -92,13 +110,7 @@ pub(super) fn run(
     storage: &mut Storage,
     bytes: &mut [u8],
 ) -> io::Result<()> {
-    let (writer, jobs) = sync::sync_channel(CAPACITY);
-    let (reports, reader) = mpsc::channel(CAPACITY);
-    let queue = Queue {
-        jobs: writer,
-        reports: reader,
-        pending: 0,
-    };
+    let (queue, Worker { jobs, reports }) = channel();
     thread::scope(|scope| {
         let network = thread::Builder::new()
             .name("shardis-swarm".into())
@@ -126,3 +138,7 @@ pub(super) fn run(
             .map_err(|_| io::Error::other("network thread failed"))?
     })
 }
+
+#[cfg(test)]
+#[path = "pressure.rs"]
+mod pressure;

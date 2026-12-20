@@ -7,7 +7,10 @@ use std::{
 };
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-use shardis_engine::wire::V1;
+use shardis_engine::{
+    storage::Part,
+    wire::{SwarmOptions, V1},
+};
 use tempfile::tempfile;
 
 const HASH: [u8; 20] = [41; 20];
@@ -243,17 +246,30 @@ fn corrupt_block_never_yields_a_seed() -> io::Result<()> {
 
 #[test]
 fn upload_requires_unchoke_and_ranges_inside_the_piece() -> io::Result<()> {
-    let sums = hashes(b"ab", 16384);
-    let spec = V1::new(HASH, 2, 16384, &sums)?;
-    let mut source = tempfile()?;
-    source.write_all(b"ab")?;
-    let verified = spec.verify(&mut source)?;
-    for (interested, begin, length) in [
-        (false, 0u32, 1u32),
-        (true, 0, 0),
-        (true, 1, 2),
-        (true, u32::MAX, 1),
-        (true, 0, u32::MAX),
+    // Even correct bytes in a skipped whole piece may not be advertised
+    // or returned on demand. Only the first piece passed the local check.
+    let sums = hashes(&[7; 16386], 16384);
+    let spec = V1::new(HASH, 16386, 16384, &sums)?;
+    let mut files = vec![];
+    for (len, selected) in [(16384, true), (2, false)] {
+        let mut file = tempfile()?;
+        file.write_all(&vec![7; len])?;
+        files.push(Part {
+            len: len as u64,
+            selected,
+            file,
+        });
+    }
+    let verified = spec
+        .download_swarm(&[], files, &SwarmOptions::default())?
+        .verified;
+    for (interested, index, begin, length) in [
+        (false, 0u32, 0u32, 1u32),
+        (true, 0, 0, 0),
+        (true, 0, 16383, 2),
+        (true, 0, u32::MAX, 1),
+        (true, 0, 0, u32::MAX),
+        (true, 1, 0, 2),
     ] {
         loopback(
             |stream| {
@@ -280,7 +296,8 @@ fn upload_requires_unchoke_and_ranges_inside_the_piece() -> io::Result<()> {
                     stream.read_exact(&mut reply)?;
                     assert_eq!(reply, UNCHOKE);
                 }
-                let mut request = vec![0, 0, 0, 13, 6, 0, 0, 0, 0];
+                let mut request = vec![0, 0, 0, 13, 6];
+                request.extend_from_slice(&index.to_be_bytes());
                 request.extend_from_slice(&begin.to_be_bytes());
                 request.extend_from_slice(&length.to_be_bytes());
                 stream.write_all(&request)?;
