@@ -34,7 +34,7 @@ export component Context inherits Panel {
     callback choose(string);
     callback column(int);
     width: kind == 1 ? 318px : kind == 2 ? 262px : 216px;
-    height: kind == 1 ? 370px : kind == 2 ? 196px : 367px;
+    height: kind == 1 ? 440px : kind == 2 ? 231px : 367px;
     drop-shadow-color: #13254628;
     drop-shadow-blur: 16px;
     drop-shadow-offset-y: 5px;
@@ -50,8 +50,10 @@ export component Context inherits Panel {
             Item { label: "Выше в очереди"; glyph: @image-url("icons/up.svg"); enabled: root.item.raise; clicked => { root.choose("up"); } }
             Item { label: "Ниже в очереди"; glyph: @image-url("icons/down.svg"); enabled: root.item.lower; clicked => { root.choose("down"); } }
             Rule {}
-            Item { label: "Открыть папку"; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("folder"); } }
-            Item { label: "Показать файлы"; glyph: @image-url("icons/file.svg"); clicked => { root.choose("files"); } }
+            Item { label: "Открыть папку"; hint: "Двойной клик"; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("folder"); } }
+            Item { label: "Вкладка «Файлы»"; glyph: @image-url("icons/file.svg"); clicked => { root.choose("files"); } }
+            Item { label: "Проверить файлы"; glyph: @image-url("icons/verify.svg"); enabled: !root.item.auditing; clicked => { root.choose("verify"); } }
+            Item { label: "Восстановить"; glyph: @image-url("icons/download.svg"); enabled: !root.item.auditing; clicked => { root.choose("repair"); } }
             Item { label: "Копировать magnet-ссылку"; glyph: @image-url("icons/link.svg"); enabled: root.item.magnet != ""; clicked => { root.choose("magnet"); } }
             Rule {}
             Item { label: "Удалить из списка…"; glyph: @image-url("icons/close.svg"); hint: "Del"; clicked => { root.choose("remove"); } }
@@ -59,8 +61,9 @@ export component Context inherits Panel {
         }
         if root.kind == 2: VerticalLayout {
             spacing: 2px;
-            Item { label: "Показать в Проводнике"; enabled: root.file.selected; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("reveal"); } }
-            Item { label: "Кто использует файл?"; glyph: @image-url("icons/warning.svg"); enabled: root.file.selected; clicked => { root.choose("locks"); } }
+            Item { label: "Показать в Проводнике"; enabled: root.file.selected && !root.file.missing; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("reveal"); } }
+            Item { label: "Кто использует файл?"; glyph: @image-url("icons/warning.svg"); enabled: root.file.selected && !root.file.missing; clicked => { root.choose("locks"); } }
+            Item { label: "Восстановить файл"; glyph: @image-url("icons/download.svg"); enabled: root.file.selected && !root.item.auditing; clicked => { root.choose("repair-file"); } }
             Item { label: "Копировать путь"; glyph: @image-url("icons/copy.svg"); enabled: root.file.selected; clicked => { root.choose("file-path"); } }
             Item { label: "Копировать имя"; glyph: @image-url("icons/file.svg"); clicked => { root.choose("file-name"); } }
         }

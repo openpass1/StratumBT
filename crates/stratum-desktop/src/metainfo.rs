@@ -35,7 +35,7 @@ pub struct Meta {
     pub name: String,
     pub files: Vec<File>,
     pub trackers: Vec<String>,
-    pub(crate) multi: bool,
+    pub multi: bool,
 }
 
 pub struct Preview {
@@ -137,6 +137,21 @@ fn valid_part(part: &str) -> bool {
 }
 
 impl Meta {
+    pub fn folder_name(&self) -> String {
+        if self.multi {
+            return self.name.clone();
+        }
+        let stem = Path::new(&self.name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if stem != self.name && valid_part(stem) {
+            stem.to_owned()
+        } else {
+            format!("{} - файлы", self.name)
+        }
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() as u64 <= MAX_META, "Слишком большие метаданные");
         let raw = torrent_from_bytes(bytes).context("Нужен файл .torrent с метаданными v1")?;

@@ -33,7 +33,10 @@ pub enum Command {
     Filter(i32),
     Inspect(Source),
     Cancel,
-    Confirm(PathBuf, Vec<u32>),
+    Confirm(PathBuf, Vec<u32>, bool),
+    Sort(i32),
+    Verify(String),
+    Repair(String, Option<u32>),
     Overwrite,
     Decline,
     Remove(String, bool),
@@ -116,6 +119,13 @@ impl Worker {
                         checked: p.selected.binary_search(&f.id).is_ok(),
                     })
                     .collect();
+                let subfolder = self
+                    .engine
+                    .queue
+                    .settings()
+                    .create_subfolder
+                    .unwrap_or(p.meta.multi);
+                let name = p.meta.folder_name();
                 self.pending = Some(p);
                 let _ = self.ui.upgrade_in_event_loop(move |app| {
                     if app.get_modal() != 2 {
@@ -125,6 +135,8 @@ impl Worker {
                     app.set_choices(view::model(rows));
                     crate::selection(&app);
                     app.set_folder(app.get_prefs().folder);
+                    app.set_subfolder(subfolder);
+                    app.set_subfolder_name(name.into());
                     app.set_modal(3);
                 });
             }
@@ -180,6 +192,13 @@ impl Worker {
                     });
                 });
             }
+            Command::Sort(index) => self.view.sort(index),
+            Command::Verify(key) => {
+                self.engine.verify(key).await?;
+            }
+            Command::Repair(key, file) => {
+                self.engine.repair(key, file).await?;
+            }
             Command::Column(index) => {
                 if index == -1 {
                     settings.columns = stratum_core::DEFAULT_COLUMNS;
@@ -207,6 +226,7 @@ impl Worker {
                 draft.update_channel = settings.update_channel;
                 draft.check_updates = settings.check_updates;
                 draft.columns = settings.columns;
+                draft.create_subfolder = settings.create_subfolder;
                 settings = draft;
                 save = true;
                 close = true;
@@ -227,9 +247,9 @@ impl Worker {
                 self.previews = JoinSet::new();
             }
             Command::Decline => self.replacement = None,
-            Command::Confirm(folder, files) => {
+            Command::Confirm(folder, files, subfolder) => {
                 let preview = self.pending.as_ref().context("Снова откройте торрент")?;
-                let plan = self.engine.plan(preview, &folder, files)?;
+                let plan = self.engine.plan(preview, &folder, files, subfolder)?;
                 let conflicts = plan.conflicts(&preview.meta);
                 if conflicts.is_empty() {
                     self.finish_add(plan).await?;

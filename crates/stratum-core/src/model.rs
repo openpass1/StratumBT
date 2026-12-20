@@ -46,6 +46,8 @@ pub struct Settings {
     pub download_kib_per_sec: Option<NonZeroU32>,
     pub upload_kib_per_sec: Option<NonZeroU32>,
     pub default_directory: Option<String>,
+    /// None preserves the initial single-file / folder default.
+    pub create_subfolder: Option<bool>,
     pub theme: Theme,
     pub palette: Palette,
     pub columns: [bool; 9],
@@ -69,6 +71,7 @@ impl Default for Settings {
             download_kib_per_sec: None,
             upload_kib_per_sec: None,
             default_directory: None,
+            create_subfolder: None,
             theme: Theme::System,
             palette: Palette::Ocean,
             columns: DEFAULT_COLUMNS,
@@ -141,6 +144,9 @@ pub(crate) struct Job {
     pub downloaded: u64,
     pub complete: bool,
     pub intent: Intent,
+    /// Limit a recovery run to one file without losing the original selection.
+    #[serde(default)]
+    pub repair_file: Option<u32>,
 }
 
 /// Unique for one attempt within a session database, including across restarts.
@@ -190,6 +196,10 @@ impl Entry {
         self.job.downloaded
     }
 
+    pub fn repair_file(&self) -> Option<u32> {
+        self.job.repair_file
+    }
+
     pub fn complete(&self) -> bool {
         self.job.complete
     }
@@ -224,6 +234,27 @@ pub enum Direction {
 #[derive(Clone, Debug)]
 pub enum Input {
     Add(Torrent),
+    AddAt {
+        torrent: Torrent,
+        parent: String,
+        subfolder: bool,
+    },
+    /// Move to the target's slot in queue order, skipping ineligible jobs.
+    Reorder {
+        key: String,
+        target: String,
+    },
+    /// The adapter has released all handles before publishing this result.
+    Checked {
+        key: String,
+        downloaded: u64,
+        problem: Option<String>,
+        seed: bool,
+    },
+    Repair {
+        key: String,
+        file: Option<u32>,
+    },
     Stop(String),
     Resume(String),
     Move(String, Direction),

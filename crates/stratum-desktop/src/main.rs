@@ -69,6 +69,15 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
         "stop" => Input::Stop(key),
         "up" => Input::Move(key, Direction::Up),
         "down" => Input::Move(key, Direction::Down),
+        "verify" | "repair" | "repair-file" => {
+            let cmd = if name == "verify" {
+                Command::Verify(key)
+            } else {
+                Command::Repair(key, (name == "repair-file").then_some(file.id as u32))
+            };
+            let _ = tx.send(cmd);
+            return Ok(());
+        }
         "folder" => return show_in_explorer(&row.path, false),
         "reveal" => return show_in_explorer(&file.path, true),
         "magnet" | "file-path" | "file-name" => {
@@ -116,6 +125,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
     app.set_error_message("".into());
     let key = app.get_current().key.to_string();
     let cmd = match name {
+        "verify" => Command::Verify(key),
         "resume" => Command::Queue(Input::Resume(key)),
         "stop" => Command::Queue(Input::Stop(key)),
         "up" => Command::Queue(Input::Move(key, Direction::Up)),
@@ -154,7 +164,15 @@ fn action(app: &App, tx: &Sender, name: &str) {
         }
         "magnet" => return inspect(app, tx, Source::Magnet(app.get_magnet().trim().to_owned())),
         "folder" => {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+            let initial = if app.get_modal() == 4 {
+                app.get_draft().folder
+            } else {
+                app.get_folder()
+            };
+            if let Some(path) = rfd::FileDialog::new()
+                .set_directory(initial.as_str())
+                .pick_folder()
+            {
                 let folder = path.to_string_lossy().as_ref().into();
                 if app.get_modal() == 4 {
                     let mut p = app.get_draft();
@@ -187,6 +205,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
                     .filter(|f| f.checked)
                     .map(|f| f.id as u32)
                     .collect(),
+                app.get_subfolder(),
             )
         }
         "cancel" => Command::Cancel,
@@ -206,6 +225,17 @@ fn bind(app: &App, tx: Sender) {
     app.set_update_text("Нажмите «Проверить», чтобы найти новую версию.".into());
     app.set_counts(view::model(vec![0; 6]));
     app.set_columns(view::model(stratum_core::DEFAULT_COLUMNS.to_vec()));
+    let send = tx.clone();
+    app.on_sort(move |i| {
+        let _ = send.send(Command::Sort(i));
+    });
+    let send = tx.clone();
+    app.on_reorder(move |key, target| {
+        let _ = send.send(Command::Queue(Input::Reorder {
+            key: key.to_string(),
+            target: target.to_string(),
+        }));
+    });
     let send = tx.clone();
     app.on_column(move |i| {
         let _ = send.send(Command::Column(i));

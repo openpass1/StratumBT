@@ -130,6 +130,8 @@ pub struct View {
     pub key: String,
     pub filter: i32,
     pub tab: i32,
+    column: i32,
+    descending: bool,
     history: VecDeque<(u64, u64)>,
 }
 
@@ -166,7 +168,30 @@ fn member_count(active: Option<u32>, total: Option<u64>) -> SharedString {
     }
 }
 
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+enum SortValue {
+    Text(String),
+    Number(u128),
+    Members(u32, Option<u64>),
+}
+
 impl View {
+    // IDs correspond to the headers in table.slint. Unknown times and
+    // populations always follow measured values, in either direction.
+    pub fn sort(&mut self, column: i32) {
+        self.descending = self.column == column && !self.descending;
+        self.column = column;
+    }
+
+    fn sorted(&self, mut items: Vec<(Option<SortValue>, Row)>) -> Vec<Row> {
+        items.sort_by(|(a, _), (b, _)| match (a, b) {
+            (Some(a), Some(b)) if self.descending => b.cmp(a),
+            (Some(a), Some(b)) => a.cmp(b),
+            _ => b.is_some().cmp(&a.is_some()),
+        });
+        items.into_iter().map(|(_, row)| row).collect()
+    }
+
     fn snapshot(&mut self, engine: &Engine, sample: bool) -> Snapshot {
         let s = engine.queue.settings();
         let mut counts = vec![0; 6];
@@ -177,19 +202,24 @@ impl View {
             |e: &&stratum_core::Entry| matches!(e.status(), Status::Downloading | Status::Queued);
         let first = entries.iter().find(eligible).map(|e| &e.torrent().key);
         let last = entries.iter().rfind(eligible).map(|e| &e.torrent().key);
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             let t = entry.torrent();
             let status = entry.status();
             let meta = engine.meta.get(&t.key);
             let total = meta.map_or(0, |m| m.selected_size(&t.files));
             let handle = entry.run_id().and_then(|id| engine.handle(id));
             let stats = handle.map(|h| h.stats());
-            let checking = stats.as_ref().is_some_and(|s| {
-                matches!(
-                    s.state,
-                    TorrentStatsState::Initializing { .. } | TorrentStatsState::Paused
-                )
-            });
+            let auditing = engine.checking(&t.key);
+            let audit = engine.audit(&t.key);
+            let missing = audit.is_some_and(|a| !a.missing.is_empty());
+            let mismatch = audit.is_some_and(|a| !a.mismatched.is_empty());
+            let checking = auditing
+                || stats.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        TorrentStatsState::Initializing { .. } | TorrentStatsState::Paused
+                    )
+                });
             let live = stats.as_ref().and_then(|s| s.live.as_ref());
             let d = live.map_or(0, |l| l.download_speed.as_bytes());
             let u = live.map_or(0, |l| l.upload_speed.as_bytes());
@@ -215,6 +245,11 @@ impl View {
                         "Остановлено"
                     },
                 ),
+                Status::Failed(_) if missing && audit.is_some_and(|a| a.missing.len() == 1) => {
+                    (5, "Нет файла")
+                }
+                Status::Failed(_) if missing => (5, "Нет файлов"),
+                Status::Failed(_) if mismatch => (5, "Расхождение"),
                 Status::Failed(_) => (5, "Ошибка"),
             };
             counts[0] += 1;
@@ -231,6 +266,10 @@ impl View {
                 ),
                 Status::Failed(msg) => msg.to_string(),
                 _ if checking => "Проверяем файлы на диске".into(),
+                _ if entry.repair_file().is_some() => "Восстанавливаем выбранный файл".into(),
+                _ if entry.complete() && audit.is_some() => {
+                    "Проверено · все выбранные файлы совпадают".into()
+                }
                 Status::Queued => "Ожидает свободного места в очереди".into(),
                 Status::Downloading if connected == 0 => "Поиск пиров…".into(),
                 _ => format!("Папка загрузки   ·   {path}"),
@@ -241,55 +280,94 @@ impl View {
                 0.0
             };
             let movable = eligible(&entry);
-            rows.push(Row {
-                key: t.key.as_str().into(),
-                name: meta.map_or(t.key.as_str(), |m| m.name.as_str()).into(),
-                size: bytes(total).into(),
-                downloaded: bytes(stored).into(),
-                progress: progress as f32,
-                percent: format!(
-                    "{}%",
-                    if entry.complete() {
-                        100
+            let name = meta.map_or(t.key.as_str(), |m| m.name.as_str());
+            let label = if checking {
+                "Проверка"
+            } else if entry.repair_file().is_some() && state == 1 {
+                "Докачка"
+            } else {
+                label
+            };
+            let rank = match self.column {
+                1 => Some(SortValue::Text(name.to_lowercase())),
+                2 => Some(SortValue::Number(total.into())),
+                3 => Some(SortValue::Number(
+                    ((stored as u128) << 64) / u128::from(total.max(1)),
+                )),
+                4 => Some(SortValue::Text(label.to_lowercase())),
+                5 => (live.is_some() || totals.seeds.is_some())
+                    .then_some(SortValue::Members(seeds, totals.seeds)),
+                6 => (live.is_some() || totals.peers.is_some())
+                    .then_some(SortValue::Members(peers, totals.peers)),
+                7 => Some(SortValue::Number(d.into())),
+                8 => Some(SortValue::Number(u.into())),
+                9 => (d > 0 && !entry.complete())
+                    .then(|| SortValue::Number((total - stored).div_ceil(d).into())),
+                10 => Some(SortValue::Number(stored.into())),
+                _ => Some(SortValue::Number(index as u128)),
+            };
+            rows.push((
+                rank,
+                Row {
+                    number: (index + 1) as i32,
+                    auditing,
+                    key: t.key.as_str().into(),
+                    name: name.into(),
+                    size: bytes(total).into(),
+                    downloaded: bytes(stored).into(),
+                    progress: progress as f32,
+                    percent: format!(
+                        "{}%",
+                        if entry.complete() {
+                            100
+                        } else {
+                            (progress * 100.).floor().min(99.) as u32
+                        }
+                    )
+                    .into(),
+                    state: state as i32,
+                    status: label.into(),
+                    down: speed(d),
+                    up: speed(u),
+                    eta: if d == 0 || entry.complete() {
+                        "—".into()
                     } else {
-                        (progress * 100.).floor().min(99.) as u32
-                    }
-                )
-                .into(),
-                state: state as i32,
-                status: if checking { "Проверка" } else { label }.into(),
-                down: speed(d),
-                up: speed(u),
-                eta: if d == 0 || entry.complete() {
-                    "—".into()
-                } else {
-                    time((total - stored).div_ceil(d)).into()
-                },
-                path: path.into(),
-                note: note.into(),
-                seeds: member_count(live.map(|_| seeds), totals.seeds),
-                peers: member_count(live.map(|_| peers), totals.peers),
-                magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
-                file_count: meta.map_or(0, |m| {
-                    if t.files.is_empty() {
-                        m.files.len()
-                    } else {
-                        t.files.len()
-                    }
-                }) as i32,
-                resume: matches!(
-                    status,
-                    Status::Stopped | Status::RetryAt(_) | Status::Failed(_)
-                ),
-                stop: matches!(
-                    status,
-                    Status::Downloading | Status::Queued | Status::RetryAt(_) | Status::Seeding
-                ),
+                        time((total - stored).div_ceil(d)).into()
+                    },
+                    path: path.into(),
+                    note: note.into(),
+                    seeds: member_count(live.map(|_| seeds), totals.seeds),
+                    peers: member_count(live.map(|_| peers), totals.peers),
+                    magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
+                    file_count: meta.map_or(0, |m| {
+                        if t.files.is_empty() {
+                            m.files.len()
+                        } else {
+                            t.files.len()
+                        }
+                    }) as i32,
+                    resume: !auditing
+                        && !missing
+                        && !mismatch
+                        && matches!(
+                            status,
+                            Status::Stopped | Status::RetryAt(_) | Status::Failed(_)
+                        ),
+                    stop: auditing
+                        || matches!(
+                            status,
+                            Status::Downloading
+                                | Status::Queued
+                                | Status::RetryAt(_)
+                                | Status::Seeding
+                        ),
 
-                raise: movable && first != Some(&t.key),
-                lower: movable && last != Some(&t.key),
-            });
+                    raise: movable && first != Some(&t.key),
+                    lower: movable && last != Some(&t.key),
+                },
+            ));
         }
+        let rows = self.sorted(rows);
         let current = rows
             .iter()
             .find(|r| r.key.as_str() == self.key)
@@ -330,14 +408,45 @@ impl View {
                                 .as_ref()
                                 .and_then(|s| s.file_progress.get(file.id as usize))
                                 .copied();
-                            let value = if !selected {
-                                "Пропустить".into()
-                            } else if let Some(n) = count {
-                                format!("{} из {}", bytes(n), bytes(file.size))
+                            let report = engine.audit(&self.key);
+                            let missing = report.is_some_and(|a| a.missing.contains(&file.id));
+                            let mismatch = report.is_some_and(|a| a.mismatched.contains(&file.id));
+                            let in_scope = entry.repair_file().is_none_or(|id| id == file.id);
+                            let count = count.filter(|_| in_scope);
+                            let done = selected
+                                && !missing
+                                && !mismatch
+                                && (entry.complete() || count == Some(file.size));
+                            let status = if !selected {
+                                "Пропущен"
+                            } else if current.auditing {
+                                "Проверка"
+                            } else if missing {
+                                "Отсутствует"
+                            } else if mismatch {
+                                "Расхождение"
+                            } else if done {
+                                "Готово"
+                            } else if !in_scope {
+                                "Ожидает"
                             } else {
-                                bytes(file.size)
+                                current.status.as_str()
                             };
-                            let mut item = line(file.name.as_str(), value);
+                            let mut item = line(file.name.as_str(), status);
+                            item.id = file.id as i32;
+                            item.missing = missing;
+                            item.problem = missing || mismatch;
+                            item.size = bytes(file.size).into();
+                            item.progress = if !selected || missing {
+                                "—".into()
+                            } else if done {
+                                "100%".into()
+                            } else if let Some(n) = count {
+                                format!("{}%", (n.saturating_mul(100) / file.size.max(1)).min(99))
+                                    .into()
+                            } else {
+                                "—".into()
+                            };
                             item.file = true;
                             item.selected = selected;
                             item.path = Path::new(current.path.as_str())
@@ -438,7 +547,12 @@ impl View {
         let limit = s
             .max_downloads
             .map_or_else(|| "∞".into(), |n| n.to_string());
-        let summary = format!("Активных загрузок   {} из {limit}", counts[1]);
+        let hint = if self.column != 0 && self.tab != 1 {
+            "Для перетаскивания нажмите «№»   ·   "
+        } else {
+            ""
+        };
+        let summary = format!("{hint}Активных загрузок   {} из {limit}", counts[1]);
         Snapshot {
             rows,
             current,
@@ -458,6 +572,7 @@ impl View {
         let options = prefs(engine.queue.settings());
         let columns = engine.queue.settings().columns;
         let (filter, tab) = (self.filter, self.tab);
+        let (column, descending) = (self.column, self.descending);
         let _ = ui.upgrade_in_event_loop(move |app| {
             if app.get_prefs() != options {
                 app.set_prefs(options);
@@ -465,6 +580,11 @@ impl View {
             if !app.get_columns().iter().eq(columns) {
                 app.set_columns(model(columns.to_vec()));
             }
+            if app.get_dragging() {
+                return;
+            }
+            app.set_sort_column(column);
+            app.set_descending(descending);
             app.set_filter(filter);
             app.set_tab(tab);
             app.set_current(snap.current);
@@ -526,4 +646,35 @@ fn active_and_estimated_counts_are_distinct() {
     assert_eq!(member_count(Some(0), Some(0)).as_str(), "0 (0)");
     assert_eq!(member_count(Some(2), None).as_str(), "2 (—)");
     assert_eq!(member_count(None, None).as_str(), "—");
+}
+
+#[test]
+fn sort_is_numeric_stable_and_keeps_unknown_values_last() {
+    let mut view = View::default();
+    let rows = || {
+        [(1, Some(1024)), (2, None), (3, Some(950)), (4, Some(950))]
+            .into_iter()
+            .map(|(number, bytes)| {
+                (
+                    bytes.map(SortValue::Number),
+                    Row {
+                        number,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    };
+    let numbers = |v: &View| {
+        v.sorted(rows())
+            .into_iter()
+            .map(|row| row.number)
+            .collect::<Vec<_>>()
+    };
+    view.sort(2);
+    assert_eq!(numbers(&view), [3, 4, 1, 2]);
+    view.sort(2);
+    assert_eq!(numbers(&view), [1, 3, 4, 2]);
+    view.sort(0);
+    assert!(!view.descending);
 }

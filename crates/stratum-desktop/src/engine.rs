@@ -1,3 +1,4 @@
+mod integrity;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
@@ -40,6 +41,7 @@ pub struct Engine {
     pub session: Arc<Session>,
     pub meta: HashMap<String, Arc<Meta>>,
     active: HashMap<RunId, Active>,
+    integrity: integrity::Integrity,
     pub log: VecDeque<String>,
     swarms: crate::swarm::Swarms,
     peers: HashMap<String, Vec<SocketAddr>>,
@@ -64,6 +66,7 @@ impl Engine {
             cache,
             meta,
             active: HashMap::new(),
+            integrity: integrity::Integrity::default(),
             swarms: crate::swarm::Swarms::new(),
             peers: HashMap::new(),
             pending: VecDeque::new(),
@@ -100,7 +103,13 @@ impl Engine {
         Ok(names)
     }
 
-    pub fn plan(&self, preview: &Preview, parent: &Path, ids: Vec<u32>) -> Result<Plan> {
+    pub fn plan(
+        &self,
+        preview: &Preview,
+        parent: &Path,
+        ids: Vec<u32>,
+        subfolder: bool,
+    ) -> Result<Plan> {
         ensure!(
             !self
                 .queue
@@ -109,7 +118,14 @@ impl Engine {
                 .any(|e| e.torrent().key == preview.meta.key),
             "Торрент уже в списке"
         );
-        Plan::new(preview, &self.cache, parent, ids, &self.occupied("")?)
+        Plan::new(
+            preview,
+            &self.cache,
+            parent,
+            ids,
+            subfolder,
+            &self.occupied("")?,
+        )
     }
 
     pub async fn commit(&mut self, preview: &Preview, plan: Plan) -> Result<()> {
@@ -121,7 +137,14 @@ impl Engine {
             "Список изменился, повторите добавление"
         );
         let mut reserved = plan.reserve(preview, &self.cache)?;
-        let effects = self.queue.apply(now(), Input::Add(plan.torrent))?;
+        let effects = self.queue.apply(
+            now(),
+            Input::AddAt {
+                torrent: plan.torrent,
+                parent: plan.parent,
+                subfolder: plan.subfolder,
+            },
+        )?;
         reserved.committed = true;
         self.meta.insert(key.clone(), preview.meta.clone());
         self.peers.insert(key.clone(), preview.peers.clone());
@@ -131,7 +154,7 @@ impl Engine {
 
     #[cfg(test)]
     async fn add(&mut self, preview: &Preview, parent: &Path, ids: Vec<u32>) -> Result<()> {
-        let plan = self.plan(preview, parent, ids)?;
+        let plan = self.plan(preview, parent, ids, preview.meta.multi)?;
         ensure!(
             plan.conflicts(&preview.meta).is_empty(),
             "Требуется подтверждение"
@@ -163,9 +186,21 @@ impl Engine {
         self.active.get(&run).map(|a| &a.handle)
     }
 
-    async fn start(&mut self, t: &Torrent) -> Result<Active> {
+    async fn start(&mut self, t: &Torrent, repair: Option<u32>) -> Result<Active> {
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
+        let mut scope;
+        let t = if let Some(id) = repair {
+            ensure!(
+                files::selected(&t.files, id) && meta.files.iter().any(|f| f.id == id),
+                "Неверный файл для восстановления"
+            );
+            scope = t.clone();
+            scope.files = vec![id];
+            &scope
+        } else {
+            t
+        };
         let folder = t.directory.as_deref().context("Не указана папка")?;
         let (storage_factory, handles) = files::before_start(t, &meta)?;
         self.meta.insert(t.key.clone(), Arc::new(meta));
@@ -205,6 +240,7 @@ impl Engine {
     /// command may only run once every prior side effect has been consumed.
     pub async fn apply(&mut self, input: Input) -> Result<()> {
         self.drain().await?;
+        self.integrity.before_command(&input).await?;
         let configure = matches!(input, Input::Configure(_));
         let forgotten = if let Input::Forget(key) = &input {
             self.queue
@@ -222,6 +258,7 @@ impl Engine {
         }
         if let Some(t) = forgotten {
             let meta = self.meta.remove(&t.key);
+            self.integrity.clear(&t.key);
             self.peers.remove(&t.key);
             self.swarms.forget(&t.key);
             files::forget(&self.cache, &t, meta.as_deref());
@@ -252,7 +289,13 @@ impl Engine {
                         .get(&torrent.key)
                         .map(|m| m.name.clone())
                         .unwrap_or_else(|| torrent.key.clone());
-                    match self.start(&torrent).await {
+                    let repair = self
+                        .queue
+                        .entries()
+                        .iter()
+                        .find(|e| e.run_id() == Some(run))
+                        .and_then(|e| e.repair_file());
+                    match self.start(&torrent, repair).await {
                         Ok(handle) => {
                             self.active.insert(run, handle);
                             let action = if transfer == Transfer::Seed {
@@ -285,6 +328,7 @@ impl Engine {
     pub async fn tick(&mut self) -> Result<()> {
         self.swarms.refresh(|key| self.meta.contains_key(key));
         self.drain().await?;
+        self.poll_integrity().await?;
         let runs: Vec<_> = self.active.keys().copied().collect();
         for run in runs {
             let Some(active) = self.active.get(&run) else {
@@ -304,7 +348,22 @@ impl Engine {
                 .handles
                 .finish_verified(stats.finished, &stats.file_progress);
             // Piece totals can include bytes from adjacent, skipped files.
-            let ids = &entry.torrent().files;
+            let repair = entry.repair_file();
+            if repair.is_some()
+                && stats.finished
+                && matches!(stats.state, State::Paused | State::Live)
+            {
+                let key = entry.torrent().key.clone();
+                self.begin_check(key, self.queue.settings().seed_after_completion)
+                    .await?;
+                continue;
+            }
+            let ids = repair.as_slice();
+            let ids = if ids.is_empty() {
+                &entry.torrent().files[..]
+            } else {
+                ids
+            };
             let downloaded = if ids.is_empty() || stats.file_progress.is_empty() {
                 stats.progress_bytes
             } else {
@@ -480,6 +539,17 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(45), transfer()).await?
     }
 
+    async fn wait_for_seed(engine: &mut Engine) -> Result<()> {
+        loop {
+            engine.tick().await?;
+            match engine.queue.entries()[0].status() {
+                Status::Failed(e) => anyhow::bail!("download failed: {e}"),
+                Status::Seeding => return Ok(()),
+                _ => tokio::time::sleep(Duration::from_millis(80)).await,
+            }
+        }
+    }
+
     async fn transfer() -> Result<()> {
         let home = tempfile::tempdir()?;
         let seed = home.path().join("seed");
@@ -585,9 +655,14 @@ mod tests {
         engine.apply(Input::Stop(key.clone())).await?;
         assert_available(&dest)?;
         drop(engine);
-        let mut restored = Engine::new(Queue::open(&db)?, receiver.clone(), cache);
+        let mut restored = Engine::new(Queue::open(&db)?, receiver.clone(), cache.clone());
         restored.tick().await?;
         assert_eq!(restored.queue.entries()[0].status(), Status::Stopped);
+        assert_eq!(
+            restored.queue.settings().default_directory.as_deref(),
+            target.to_str()
+        );
+        assert_eq!(restored.queue.settings().create_subfolder, Some(true));
         assert_eq!(restored.queue.entries()[0].torrent().files, vec![id]);
         // The persisted counter still says "complete". A changed file must
         // get a new download slot, then return to seeding after repair.
@@ -606,25 +681,83 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         assert_eq!(fs::read(&dest)?, data);
+        // A manual check reads boundary data from scratch, never the skipped neighbour.
+        restored.verify(key.clone()).await?;
+        while restored.checking(&key) {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            restored.tick().await?;
+        }
+        assert!(
+            restored.queue.entries()[0].complete(),
+            "{:?}",
+            restored.audit(&key)
+        );
+        restored.apply(Input::Stop(key.clone())).await?;
+        let mut corrupt = data.clone();
+        corrupt[70_000] ^= 1;
+        fs::write(&dest, &corrupt)?;
+        restored.verify(key.clone()).await?;
+        while restored.checking(&key) {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            restored.tick().await?;
+        }
+        assert!(restored.audit(&key).unwrap().mismatched.contains(&id));
+        assert_eq!(fs::read(&dest)?, corrupt);
+        assert!(restored.active.is_empty());
+        fs::remove_file(&dest)?;
+        loop {
+            restored.tick().await?;
+            if restored
+                .audit(&key)
+                .is_some_and(|a| a.missing.contains(&id))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(restored.apply(Input::Resume(key.clone())).await.is_err());
+        assert!(!dest.exists() && !restored.queue.entries()[0].complete());
+        assert!(restored.repair(key.clone(), Some(1 - id)).await.is_err());
+        drop(restored);
+        let mut restored = Engine::new(Queue::open(&db)?, receiver.clone(), cache);
+        restored.peers.insert(key.clone(), vec![peer]);
+        restored.tick().await?;
+        assert!(!dest.exists());
+        restored.apply(Input::Resume(key.clone())).await?;
+        assert!(matches!(
+            restored.queue.entries()[0].status(),
+            Status::Failed(_)
+        ));
+        assert!(!dest.exists());
+        restored.repair(key.clone(), Some(id)).await?;
+        loop {
+            restored.tick().await?;
+            match restored.queue.entries()[0].status() {
+                Status::Failed(e) => anyhow::bail!("single recovery failed: {e}"),
+                Status::Seeding => break,
+                _ => tokio::time::sleep(Duration::from_millis(80)).await,
+            }
+        }
+        assert_eq!(fs::read(&dest)?, data);
         // Del on an active seed keeps everything, including skipped neighbours.
         restored.remove(key.clone(), false).await?;
         assert!(restored.active.is_empty() && restored.queue.entries().is_empty());
         assert_eq!(fs::read(&dest)?, data);
         assert_eq!(fs::read(&skipped)?, b"do not touch");
         // A dismissed overwrite and a stale confirmation must be harmless.
-        let plan = restored.plan(&preview, &target, vec![id])?;
+        let plan = restored.plan(&preview, &target, vec![id], true)?;
         assert_eq!(plan.conflicts(&preview.meta), ["test.bin"]);
         drop(plan);
         assert!(restored.add(&preview, &target, vec![id]).await.is_err());
         assert_eq!(fs::read(&dest)?, data);
-        let stale = restored.plan(&preview, &target, vec![id])?;
+        let stale = restored.plan(&preview, &target, vec![id], true)?;
         fs::write(&dest, b"another version")?;
         assert!(restored.commit(&preview, stale).await.is_err());
         assert!(restored.queue.entries().is_empty());
         assert_eq!(fs::read(&dest)?, b"another version");
         // Rechecking a file already on disk must not claim it as a new download.
         fs::write(&dest, &data)?;
-        let matching = restored.plan(&preview, &target, vec![id])?;
+        let matching = restored.plan(&preview, &target, vec![id], true)?;
         restored.commit(&preview, matching).await?;
         loop {
             restored.tick().await?;
@@ -638,7 +771,7 @@ mod tests {
         assert_eq!(fs::read(&dest)?, data);
         fs::write(&dest, b"another version")?;
         // Explicit overwrite repairs the data. Shift+Del only removes that file.
-        let confirmed = restored.plan(&preview, &target, vec![id])?;
+        let confirmed = restored.plan(&preview, &target, vec![id], true)?;
         restored.commit(&preview, confirmed).await?;
         loop {
             restored.tick().await?;
@@ -649,10 +782,50 @@ mod tests {
             }
         }
         assert_eq!(fs::read(&dest)?, data);
-        restored.remove(key, true).await?;
+        restored.remove(key.clone(), true).await?;
         assert!(restored.active.is_empty() && restored.queue.entries().is_empty());
         assert!(!dest.exists());
-        assert_eq!(fs::read(skipped)?, b"do not touch");
+        assert_eq!(fs::read(&skipped)?, b"do not touch");
+        // Recover exactly one of two deleted files. No recreation of its neighbour.
+        let both = home.path().join("both");
+        fs::create_dir(&both)?;
+        let plan = restored.plan(&preview, &both, preview.selected.clone(), false)?;
+        restored.commit(&preview, plan).await?;
+        wait_for_seed(&mut restored).await?;
+        let one = both.join("test.bin");
+        let two = both.join("other.bin");
+        fs::remove_file(&one)?;
+        fs::remove_file(&two)?;
+        while !restored
+            .audit(&key)
+            .is_some_and(|report| report.missing.len() == 2)
+        {
+            restored.tick().await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(restored.active.is_empty());
+        restored.repair(key.clone(), Some(id)).await?;
+        loop {
+            restored.tick().await?;
+            if let Status::Failed(reason) = restored.queue.entries()[0].status() {
+                ensure!(
+                    restored
+                        .audit(&key)
+                        .is_some_and(|a| a.missing.contains(&(1 - id))),
+                    "{reason}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!two.exists());
+        assert_eq!(fs::read(&one)?, data);
+        restored.repair(key.clone(), None).await?;
+        wait_for_seed(&mut restored).await?;
+        assert_eq!(fs::read(&one)?, data);
+        assert_eq!(fs::read(&two)?, fs::read(seed.join("other.bin"))?);
+        restored.remove(key, true).await?;
+        assert!(both.is_dir());
         assert_eq!(fs::read(extra)?, b"keep me");
         receiver.stop().await;
         seeder.stop().await;

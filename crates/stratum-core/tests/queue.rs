@@ -334,3 +334,69 @@ fn checking_is_not_idle_and_a_damaged_seed_must_get_a_slot() {
     assert!(q.apply(204, Report(a, Stopped)).unwrap().is_empty());
     assert_eq!(started(&q.apply(205, Report(b, Stopped)).unwrap()), ["a"]);
 }
+
+#[test]
+fn drag_moves_eligible_jobs_and_waits_for_the_download_slot() {
+    let mut q = queue(&["a", "b", "c", "d", "e"]);
+    q.apply(0, Stop("b".into())).unwrap();
+    let old = run(&q, "a");
+    let effects = q
+        .apply(
+            1,
+            Reorder {
+                key: "d".into(),
+                target: "a".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(effects, [Effect::Stop { run: old }]);
+    let keys = |q: &Queue| {
+        q.entries()
+            .iter()
+            .map(|e| e.torrent().key.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&q), ["d", "b", "a", "c", "e"]);
+    assert_eq!(started(&q.apply(2, Report(old, Stopped)).unwrap()), ["d"]);
+    q.apply(
+        3,
+        Reorder {
+            key: "a".into(),
+            target: "e".into(),
+        },
+    )
+    .unwrap();
+    q.apply(
+        4,
+        Reorder {
+            key: "b".into(),
+            target: "d".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(keys(&q), ["d", "b", "c", "e", "a"]);
+    assert!(matches!(
+        q.apply(
+            5,
+            Reorder {
+                key: "d".into(),
+                target: "gone".into()
+            }
+        ),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
+fn last_destination_is_committed_with_the_torrent() {
+    let mut q = queue(&[]);
+    let add_at = |parent: &str, subfolder| AddAt {
+        torrent: Torrent::new("x", "x.torrent"),
+        parent: parent.to_owned(),
+        subfolder,
+    };
+    q.apply(0, add_at("D:/test", true)).unwrap();
+    assert!(q.apply(1, add_at("D:/other", false)).is_err());
+    assert_eq!(q.settings().default_directory.as_deref(), Some("D:/test"));
+    assert_eq!(q.settings().create_subfolder, Some(true));
+}

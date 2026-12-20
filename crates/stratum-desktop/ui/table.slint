@@ -2,11 +2,11 @@ import { ListView } from "std-widgets.slint";
 import { Colors, Glyph, Label, Hint, Action, Meter, Rule, Panel } from "controls.slint";
 
 export struct Row {
-    key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
+    number: int, auditing: bool, key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
     state: int, status: string, down: string, up: string, eta: string, path: string, note: string,
     seeds: string, peers: string, magnet: string, file-count: int, resume: bool, stop: bool, raise: bool, lower: bool,
 }
-export struct Line { name: string, value: string, file: bool, selected: bool, path: string }
+export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, path: string }
 export struct Filter { name: string, count: int, glyph: image }
 export struct Sample { down: float, up: float }
 
@@ -73,34 +73,90 @@ export component Sidebar inherits Rectangle {
     }
 }
 
+component Heading inherits Rectangle {
+    in property <string> title;
+    in property <int> column;
+    in property <int> sorted;
+    in property <bool> descending;
+    in property <TextHorizontalAlignment> align: left;
+    callback sort(int);
+    callback context(length,length);
+    accessible-role: button;
+    accessible-label: title;
+    accessible-action-default => { sort(column); }
+    property <bool> active: sorted == column;
+    background: mouse.has-hover ? Colors.selected : transparent;
+    border-radius: 5px;
+    Hint {
+        x: 0px; width: root.width;
+        text: root.title + (root.active ? root.descending ? " ↓" : " ↑" : "");
+        horizontal-alignment: root.align;
+        font-weight: root.active ? 600 : 500;
+        color: root.active || mouse.has-hover ? Colors.ink : Colors.muted;
+    }
+    mouse := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.sort(root.column); }
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+}
+
 component Columns inherits Rectangle {
     min-width: 0px; preferred-width: 1px;
     in property <bool> header;
     in property <Row> item;
-    in property <int> index;
     in property <bool> selected;
     in property <[bool]> columns;
+    in property <int> sorted;
+    in property <bool> descending;
+    in property <int> marker;
+    in property <bool> movable: (item.raise || item.lower) && sorted == 0;
     callback select;
+    callback open;
+    callback sort(int);
     callback context(length,length);
+    callback hold;
+    callback drag(int);
+    callback release(bool);
     height: header ? 36px : 44px;
     background: header ? Colors.bg : selected ? Colors.selected : area.has-hover ? Colors.hover : transparent;
     border-radius: 6px;
     property <color> tone: item.state == 3 ? Colors.green : item.state == 5 ? Colors.red : item.state == 1 ? Colors.ink : Colors.muted;
     if root.selected: Rectangle { x: 0; width: 3px; height: 29px; border-radius: 2px; background: Colors.ink; }
+    if root.marker != 0: Rectangle { x: 4px; y: root.marker < 0 ? 0px : parent.height - 2px; width: parent.width - 8px; height: 2px; background: Colors.ink; }
     HorizontalLayout { x: 0; y: 0; width: root.width; height: root.height;
-        padding-left: 10px; padding-right: 10px; spacing: root.width < 900px ? 6px : 9px;
-        HorizontalLayout {
-            spacing: 8px; horizontal-stretch: 1;
-            if !root.header && root.width >= 795px: Hint { text: root.index + 1; width: 18px; }
-            if root.header: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/columns.svg"); width: 15px; height: 15px; }
-            if !root.header: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/torrent.svg"); colorize: root.tone; width: 16px; height: 16px; }
-            Label { horizontal-stretch: 1; text: root.header ? "Название" : root.item.name; color: root.header ? Colors.muted : Colors.text; font-size: root.header ? 12px : 13px; font-weight: root.selected ? 600 : 400; }
+        padding-left: 8px; padding-right: 17px; spacing: root.width < 900px ? 6px : 9px;
+        Rectangle {
+            width: 30px;
+            if root.header: Heading { title: "№"; column: 0; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.number; horizontal-alignment: center; }
         }
-        if root.columns[0] && root.width >= 702px: Hint { width: 60px; text: root.header ? "Размер" : root.item.size; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: right; }
-        if root.columns[8]: Hint { width: 63px; text: root.header ? "Скачано" : root.item.downloaded; horizontal-alignment: right; }
+        Rectangle {
+            horizontal-stretch: 1; min-width: 0px;
+            if root.header: Heading { title: "Название"; column: 1; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: HorizontalLayout {
+                spacing: 6px;
+                if root.width >= 760px: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/torrent.svg"); colorize: root.tone; width: 16px; height: 16px; }
+                Label { horizontal-stretch: 1; text: root.item.name; font-weight: root.selected ? 600 : 400; }
+            }
+        }
+        if root.columns[0] && root.width >= 702px: Rectangle {
+            width: 65px;
+            if root.header: Heading { title: "Размер"; column: 2; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.size; color: Colors.text; horizontal-alignment: right; }
+        }
+        if root.columns[8]: Rectangle {
+            width: 69px;
+            if root.header: Heading { title: "Скачано"; column: 10; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.downloaded; horizontal-alignment: right; }
+        }
         if root.columns[1]: Rectangle {
-            width: clamp(root.width * 0.128, 90px, 206px);
-            if root.header: Hint { text: "Прогресс"; }
+            width: clamp(root.width * 0.125, 86px, 206px);
+            if root.header: Heading { title: "Прогресс"; column: 3; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
             if !root.header: HorizontalLayout {
                 spacing: 4px;
                 Meter { cross-axis-self-alignment: center; horizontal-stretch: 1; progress: root.item.progress; live: root.item.state == 1; tone: root.item.state == 2 ? Colors.ink.transparentize(0.45) : root.tone; }
@@ -109,25 +165,57 @@ component Columns inherits Rectangle {
         }
         if root.columns[2]: Rectangle {
             width: 103px;
-            if root.header: Hint { text: "Состояние"; }
+            if root.header: Heading { title: "Состояние"; column: 4; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
             if !root.header: Rectangle {
                 height: 25px; width: min(parent.width, status-label.preferred-width + 16px); x: 0px;
                 border-radius: 7px; background: root.tone.transparentize(0.91);
                 status-label := Hint { text: root.item.status; font-weight: 500; color: root.tone; horizontal-alignment: center; }
             }
         }
-        if root.columns[6]: Hint { width: 70px; text: root.header ? "Сиды" : root.item.seeds; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
-        if root.columns[7]: Hint { width: 70px; text: root.header ? "Пиры" : root.item.peers; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
-        if root.columns[3]: Hint { width: 76px; text: root.header ? "Приём" : root.item.down; color: root.header || root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: right; }
-        if root.columns[4] && root.width >= (root.columns[8] ? 834px : 746px): Hint { width: 76px; text: root.header ? "Отдача" : root.item.up; color: root.header || root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
-        if root.columns[5] && root.width >= (root.columns[8] ? 960px : 878px): Hint { width: 76px; text: root.header ? "Осталось" : root.item.eta; horizontal-alignment: right; }
+        if root.columns[6]: Rectangle {
+            width: 69px;
+            if root.header: Heading { title: "Сиды"; column: 5; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.seeds; color: Colors.text; horizontal-alignment: center; }
+        }
+        if root.columns[7]: Rectangle {
+            width: 69px;
+            if root.header: Heading { title: "Пиры"; column: 6; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.peers; color: Colors.text; horizontal-alignment: center; }
+        }
+        if root.columns[3]: Rectangle {
+            width: 77px;
+            if root.header: Heading { title: "Приём"; column: 7; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.down; color: root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: right; }
+        }
+        if root.columns[4] && root.width >= (root.columns[8] ? 865px : 800px): Rectangle {
+            width: 77px;
+            if root.header: Heading { title: "Отдача"; column: 8; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.up; color: root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
+        }
+        if root.columns[5] && root.width >= (root.columns[8] ? 974px : 890px): Rectangle {
+            width: 77px;
+            if root.header: Heading { title: "Осталось"; column: 9; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.eta; color: Colors.muted; horizontal-alignment: right; }
+        }
     }
     area := TouchArea {
-        mouse-cursor: root.header ? pointer : default;
-        clicked => { if root.header { root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y); } else { root.select(); } }
+        enabled: !root.header;
+        mouse-cursor: root.movable ? (self.pressed ? grabbing : grab) : default;
+        clicked => { root.select(); }
+        double-clicked => { root.open(); }
+        moved => {
+            if self.pressed && root.movable {
+                root.drag(floor(self.mouse-y / root.height));
+            }
+        }
         pointer-event(e) => {
             if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
                 root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+            }
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.hold(); }
+            if e.kind == PointerEventKind.cancel { root.release(false); }
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                root.release(self.mouse-x >= 0px && self.mouse-x <= self.width);
             }
         }
     }
@@ -139,6 +227,14 @@ export component Transfers inherits Panel {
     in property <Row> current;
     in property <bool> empty;
     in property <[bool]> columns;
+    in property <int> sorted;
+    in property <bool> descending;
+    in-out property <bool> dragging;
+    private property <int> source-index: -1;
+    private property <int> target-index: -1;
+    callback sort(int);
+    callback open(Row);
+    callback reorder(string,string);
     callback select(Row);
     callback context(Row,length,length);
     callback header-menu(length,length);
@@ -146,12 +242,36 @@ export component Transfers inherits Panel {
     VerticalLayout {
         padding: 6px;
         Columns { header: true; columns: root.columns;
+            sorted: root.sorted; descending: root.descending;
+            sort(i) => { root.sort(i); }
             context(x,y) => { root.header-menu(x,y); }
         }
         ListView {
             vertical-stretch: 1;
             for row[i] in root.rows: Columns {
-                item: row; index: i; selected: row.key == root.current.key;
+                item: row; selected: row.key == root.current.key;
+                sorted: root.sorted;
+                marker: root.target-index == i ? (i < root.source-index ? -1 : 1) : 0;
+                open => { root.open(row); }
+                hold => { root.source-index = i; root.dragging = true; }
+                drag(offset) => {
+                    if root.source-index == i {
+                        root.target-index = i + offset;
+                        if offset == 0 || root.target-index < 0 || root.target-index >= root.rows.length
+                            || !(root.rows[root.target-index].raise || root.rows[root.target-index].lower) {
+                            root.target-index = -1;
+                        }
+                    }
+                }
+                release(ok) => {
+                    if root.source-index == i {
+                        if ok && root.target-index >= 0 && root.target-index < root.rows.length {
+                            root.select(row);
+                            root.reorder(row.key, root.rows[root.target-index].key);
+                        }
+                        root.target-index = -1; root.source-index = -1; root.dragging = false;
+                    }
+                }
                 columns: root.columns;
                 select => { root.select(row); }
                 context(x,y) => { root.context(row,x,y); }
@@ -259,6 +379,13 @@ export component Details inherits Panel {
             }
             Label { text: root.item.note; wrap: word-wrap; font-size: 12px; color: root.item.state == 5 ? Colors.red : Colors.muted; vertical-stretch: 1; }
         }
+        if root.tab == 1 && root.item.key != "": HorizontalLayout {
+            height: 20px; padding-left: 5px; padding-right: 22px; spacing: 12px;
+            Hint { text: "Имя файла"; horizontal-stretch: 1; }
+            Hint { text: "Размер"; width: 82px; horizontal-alignment: right; }
+            Hint { text: "Прогресс"; width: 76px; horizontal-alignment: right; }
+            Hint { text: "Состояние"; width: 104px; horizontal-alignment: right; }
+        }
         if root.tab != 0 && (root.item.key != "" || root.tab == 4): ListView {
             vertical-stretch: 1;
             for line in root.lines: Rectangle {
@@ -274,11 +401,13 @@ export component Details inherits Panel {
                     }
                 }
                 HorizontalLayout {
-                    padding-left: 5px;
-                    if line.file: Glyph { source: @image-url("icons/file.svg"); cross-axis-self-alignment: center; width: 15px; height: 15px; }
-                    spacing: 12px;
-                    Label { text: line.name; horizontal-stretch: 1; }
-                    Hint { text: line.value; horizontal-alignment: right; }
+                    padding-left: 5px; padding-right: 22px; spacing: 12px;
+                    if line.file: Glyph { source: line.problem ? @image-url("icons/warning.svg") : @image-url("icons/file.svg"); colorize: line.problem ? Colors.red : Colors.muted; cross-axis-self-alignment: center; width: 15px; height: 15px; }
+                    Label { text: line.name; min-width: 0px; horizontal-stretch: 1; color: line.file && !line.selected ? Colors.muted : Colors.text; }
+                    if line.file: Hint { text: line.size; width: 82px; horizontal-alignment: right; }
+                    if line.file: Hint { text: line.progress; width: 76px; horizontal-alignment: right; }
+                    if line.file: Hint { text: line.value; width: 104px; color: line.problem ? Colors.red : line.progress == "100%" ? Colors.green : Colors.muted; horizontal-alignment: right; }
+                    if !line.file: Hint { text: line.value; horizontal-alignment: right; }
                 }
             }
         }

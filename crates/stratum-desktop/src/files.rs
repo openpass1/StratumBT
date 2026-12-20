@@ -1,5 +1,9 @@
 //! Map a torrent's selected files to a download directory. All disk operations
 //! use paths rebuilt from validated metainfo, never strings supplied by a row.
+mod audit;
+pub use audit::Audit;
+pub(crate) use audit::verify;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
@@ -178,6 +182,8 @@ pub fn names(t: &Torrent, m: &Meta) -> Result<impl Iterator<Item = String>> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
     pub(crate) torrent: Torrent,
+    pub(crate) parent: String,
+    pub(crate) subfolder: bool,
     existing: BTreeMap<u32, Stamp>,
     owns_root: bool,
 }
@@ -198,6 +204,7 @@ impl Plan {
         cache: &Path,
         parent: &Path,
         mut files: Vec<u32>,
+        subfolder: bool,
         busy: &HashSet<String>,
     ) -> Result<Self> {
         let meta = &preview.meta;
@@ -213,13 +220,13 @@ impl Plan {
         );
         check_directory(parent)?;
         ensure!(parent.is_dir(), "Выберите существующую папку");
-        let root = if meta.multi {
-            parent.join(&meta.name)
+        let root = if subfolder {
+            parent.join(meta.folder_name())
         } else {
             parent.to_owned()
         };
         check_directory(&root)?;
-        let owns_root = meta.multi && !root.try_exists()?;
+        let owns_root = subfolder && !root.try_exists()?;
         let mut existing = BTreeMap::new();
         let forbidden = cache.parent().context("Нет папки профиля")?;
         let reserved = normalized(forbidden) + "/";
@@ -252,6 +259,8 @@ impl Plan {
         };
         Ok(Self {
             torrent,
+            parent: parent.to_string_lossy().into_owned(),
+            subfolder,
             existing,
             owns_root,
         })
@@ -401,6 +410,68 @@ impl Ownership {
     }
 }
 
+/// Only an explicit recovery may replace a missing reservation. Validate the
+/// entire scope before creating anything. Existing files are never truncated.
+pub(crate) fn reserve_repair(t: &Torrent, meta: &Meta, file: Option<u32>) -> Result<Reservations> {
+    let root = output(t)?;
+    check_directory(root)?;
+    let mut ownership = Ownership::load(t)?;
+    let legacy = ownership.files.is_empty();
+    let mut guard = Reservations::default();
+    ensure!(
+        !legacy || file.is_none(),
+        "Сначала проверьте всю раздачу старой версии"
+    );
+    let mut missing = vec![];
+    for f in meta
+        .files
+        .iter()
+        .filter(|f| selected(&t.files, f.id) && file.is_none_or(|id| id == f.id))
+    {
+        let path = root.join(&f.name);
+        if let Some(stamp) = inspect_file(&path)? {
+            if legacy {
+                ownership.files.insert(f.id, stamp);
+            } else {
+                ownership.verify(f.id, &stamp, &path)?;
+                ensure!(
+                    !ownership.reused.contains(&f.id) || ownership.files[&f.id] == stamp,
+                    "Ранее существовавший файл изменён. Добавьте торрент заново"
+                );
+            }
+        } else {
+            ensure!(
+                legacy || ownership.files.contains_key(&f.id),
+                "Нет разрешения на создание файла"
+            );
+            missing.push((f.id, path));
+        }
+    }
+    for (id, path) in missing {
+        let parent = path.parent().context("Нет папки файла")?;
+        fs::create_dir_all(parent)?;
+        check_directory(parent)?;
+        let stamp = create_new(&path)?;
+        guard.created.push((path, stamp.clone()));
+        ownership.reused.remove(&id);
+        ownership.files.insert(id, stamp);
+    }
+    ownership.save(t)?;
+    Ok(guard)
+}
+
+pub(crate) fn missing(t: &Torrent, meta: &Meta) -> BTreeSet<u32> {
+    let Ok(root) = output(t) else {
+        return BTreeSet::new();
+    };
+    meta.files
+        .iter()
+        .filter(|f| selected(&t.files, f.id))
+        .filter(|f| matches!(root.join(&f.name).try_exists(), Ok(false)))
+        .map(|f| f.id)
+        .collect()
+}
+
 pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactory, Handles)> {
     let root = output(t)?;
     check_directory(root)?;
@@ -430,11 +501,7 @@ pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactor
                 continue;
             }
             Some(current) => current,
-            None => {
-                fs::create_dir_all(path.parent().context("Нет папки файла")?)?;
-                ownership.reused.remove(&f.id);
-                create_new(&path)?
-            }
+            None => bail!("Нет файла {}. Нажмите «Восстановить»", f.name),
         };
         ownership.files.insert(f.id, stamp);
         changed = true;
@@ -728,11 +795,60 @@ mod tests {
     }
 
     #[test]
+    fn folder_choices_keep_parent_and_protect_other_paths() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let cache = home.path().join("profile/torrents");
+        let mut preview = preview();
+        let flat = Plan::new(
+            &preview,
+            &cache,
+            home.path(),
+            vec![1],
+            false,
+            &HashSet::new(),
+        )?;
+        assert_eq!(output(&flat.torrent)?, home.path());
+        assert!(!flat.owns_root);
+        let meta = Arc::get_mut(&mut preview.meta).unwrap();
+        meta.files.truncate(1);
+        meta.multi = false;
+        for (name, folder) in [
+            ("image.iso", "image"),
+            ("README", "README - файлы"),
+            ("archive.tar.gz", "archive.tar"),
+            ("...iso", "...iso - файлы"),
+        ] {
+            let meta = Arc::get_mut(&mut preview.meta).unwrap();
+            meta.name = name.into();
+            meta.files[0].name = name.into();
+            let nested = Plan::new(
+                &preview,
+                &cache,
+                home.path(),
+                vec![0],
+                true,
+                &HashSet::new(),
+            )?;
+            assert_eq!(output(&nested.torrent)?, home.path().join(folder));
+            assert_eq!(nested.parent, home.path().to_str().unwrap());
+            assert!(nested.subfolder && nested.owns_root);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replacement_or_missing_index_prevents_deleting_any_file() -> Result<()> {
         let home = tempfile::tempdir()?;
         let cache = home.path().join("profile/torrents");
         let preview = preview();
-        let plan = Plan::new(&preview, &cache, home.path(), vec![0, 1], &HashSet::new())?;
+        let plan = Plan::new(
+            &preview,
+            &cache,
+            home.path(),
+            vec![0, 1],
+            true,
+            &HashSet::new(),
+        )?;
         plan.reserve(&preview, &cache)?.committed = true;
         let t = &plan.torrent;
         let first = output(t)?.join("first.dat");
@@ -761,12 +877,19 @@ mod tests {
         let first = root.join("first.dat");
         let last = root.join("nested/last.dat");
         fs::write(&first, b"ok")?;
-        let plan = Plan::new(&preview, &cache, home.path(), vec![1, 0], &HashSet::new())?;
+        let plan = Plan::new(
+            &preview,
+            &cache,
+            home.path(),
+            vec![1, 0],
+            true,
+            &HashSet::new(),
+        )?;
         assert_eq!(plan.conflicts(&preview.meta), ["first.dat"]);
         assert!(!last.exists());
         let t = &plan.torrent;
         let busy = names(t, &preview.meta)?.collect();
-        assert!(Plan::new(&preview, &cache, home.path(), vec![0], &busy).is_err());
+        assert!(Plan::new(&preview, &cache, home.path(), vec![0], true, &busy).is_err());
         plan.reserve(&preview, &cache)?.committed = true;
         fs::write(&last, b"done")?;
         assert!(remove_selected(t, &preview.meta, &busy).is_err());
@@ -786,14 +909,31 @@ mod tests {
         let preview = preview();
         let root = home.path().join("collection");
         fs::create_dir_all(root.join("nested"))?;
-        let plan = Plan::new(&preview, &cache, home.path(), vec![0, 1], &HashSet::new())?;
+        let plan = Plan::new(
+            &preview,
+            &cache,
+            home.path(),
+            vec![0, 1],
+            true,
+            &HashSet::new(),
+        )?;
         let last = root.join("nested/last.dat");
         fs::write(&last, b"late")?;
         assert!(plan.reserve(&preview, &cache).is_err());
         assert!(!root.join("first.dat").exists());
         assert_eq!(fs::read(&last)?, b"late");
         fs::hard_link(&last, root.join("first.dat"))?;
-        assert!(Plan::new(&preview, &cache, home.path(), vec![0], &HashSet::new()).is_err());
+        assert!(
+            Plan::new(
+                &preview,
+                &cache,
+                home.path(),
+                vec![0],
+                true,
+                &HashSet::new()
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

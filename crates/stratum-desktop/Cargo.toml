@@ -15,6 +15,7 @@ anyhow = "1"
 arboard = { version = "3", default-features = false }
 dirs = "6"
 fs2 = "0.4"
+librqbit-sha1-wrapper = { version = "=9.1.0", default-features = false, features = ["sha1-ring"] }
 librqbit-tracker-comms = "=9.1.0"
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 rfd = "0.18"

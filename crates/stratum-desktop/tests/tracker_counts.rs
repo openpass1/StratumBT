@@ -101,7 +101,7 @@ async fn counts_arrive_on_http_and_udp_announces_without_peers() -> Result<()> {
         client.clone(),
         root.path().join("profile/torrents"),
     );
-    let plan = engine.plan(&preview, &folder, vec![0])?;
+    let plan = engine.plan(&preview, &folder, vec![0], false)?;
     engine.commit(&preview, plan).await?;
     let receive = async {
         loop {

@@ -39,6 +39,13 @@ export component App inherits Window {
     in property <[string]> lock-users;
     callback row-action(string,Row,Line);
     callback column(int);
+    callback sort(int);
+    callback reorder(string,string);
+    in property <int> sort-column;
+    in property <bool> descending;
+    in-out property <bool> dragging;
+    in-out property <bool> subfolder;
+    in property <string> subfolder-name;
 
     function show-menu(kind:int, at-x:length, at-y:length) {
         anchor-x = at-x; anchor-y = at-y; menu = kind;
@@ -130,6 +137,7 @@ export component App inherits Window {
                     VRule { cross-axis-self-alignment: center; height: 35px; }
                     Tool { width: 59px; label: "Выше"; glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
                     Tool { width: 59px; label: "Ниже"; glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
+                    Tool { width: 78px; label: "Проверить"; glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing; clicked => { root.action("verify"); } }
                     Tool { width: 69px; label: "Удалить"; glyph: @image-url("icons/bin.svg"); enabled: root.current.key != ""; clicked => { root.request-remove(root.current,false); } }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
@@ -160,6 +168,10 @@ export component App inherits Window {
                 VerticalLayout {
                     horizontal-stretch: 1;
                     Transfers { mark: logo.mark; vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; columns: root.columns;
+                        sorted: root.sort-column; descending: root.descending; dragging <=> root.dragging;
+                        sort(i) => { root.sort(i); }
+                        open(row) => { root.row-action("folder",row,root.menu-file); }
+                        reorder(key,target) => { root.reorder(key,target); }
                         select(row) => { root.mark-row(row); }
                         context(row,x,y) => {
                             root.mark-row(row);
@@ -256,6 +268,11 @@ export component App inherits Window {
                         Action { glyph: @image-url("icons/folder.svg"); label: "Обзор"; width: 108px; selected: true; clicked => { root.action("folder"); } }
                     }
                     HorizontalLayout {
+                        spacing: 10px;
+                        CheckBox { text: "Создать подпапку"; checked <=> root.subfolder; }
+                        Hint { text: root.subfolder ? root.subfolder-name : ""; horizontal-stretch: 1; color: Colors.ink; }
+                    }
+                    HorizontalLayout {
                         Hint { text: root.selection; horizontal-stretch: 1; }
                         Action { height: 28px; label: "Все"; width: 57px; has-icon: false; clicked => { root.action("all"); } }
                         Action { height: 28px; label: "Снять выбор"; width: 107px; has-icon: false; clicked => { root.action("none"); } }
@@ -266,7 +283,7 @@ export component App inherits Window {
                         for choice[i] in root.choices: Rectangle {
                             height: 33px;
                             HorizontalLayout {
-                                spacing: 6px;
+                                spacing: 6px; padding-right: 20px;
                                 CheckBox { checked: choice.checked; toggled => { root.toggle-file(i,self.checked); } }
                                 Label { text: choice.name; horizontal-stretch: 1;
                                     TouchArea { clicked => { root.toggle-file(i,!choice.checked); } }

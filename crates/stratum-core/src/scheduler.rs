@@ -49,6 +49,16 @@ impl State {
     pub fn step(&mut self, now: u64, input: Input) -> Result<Vec<Effect>, Error> {
         let check_stalls = matches!(input, Input::Tick);
         match input {
+            Input::AddAt {
+                torrent,
+                parent,
+                subfolder,
+            } => {
+                self.settings.default_directory = Some(parent);
+                self.settings.create_subfolder = Some(subfolder);
+                self.settings.validate()?;
+                return self.step(now, Input::Add(torrent));
+            }
             Input::Add(mut torrent) => {
                 torrent.validate()?;
                 if self.index(&torrent.key).is_ok() {
@@ -65,6 +75,7 @@ impl State {
                     job: Job {
                         torrent: torrent.into(),
                         downloaded: 0,
+                        repair_file: None,
                         complete: false,
                         intent: if self.settings.auto_start {
                             Intent::Enabled
@@ -74,6 +85,54 @@ impl State {
                     },
                     run: None,
                 });
+            }
+            Input::Reorder { key, target } => {
+                let from = self.index(&key)?;
+                let to = self.index(&target)?;
+                if self.entries[from].eligible() && self.entries[to].eligible() {
+                    let mut pos = from;
+                    while pos != to {
+                        let next = if pos < to {
+                            (pos + 1..=to).find(|&n| self.entries[n].eligible())
+                        } else {
+                            (to..pos).rev().find(|&n| self.entries[n].eligible())
+                        }
+                        .expect("eligible target");
+                        self.entries.swap(pos, next);
+                        pos = next;
+                    }
+                }
+            }
+            Input::Checked {
+                key,
+                downloaded,
+                problem,
+                seed,
+            } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run.is_some() {
+                    return Err(Error::Busy);
+                }
+                entry.job.repair_file = None;
+                entry.job.downloaded = downloaded;
+                entry.job.complete = problem.is_none();
+                entry.job.intent = match problem {
+                    Some(reason) => Intent::Failed(reason),
+                    None if seed => Intent::Enabled,
+                    None => Intent::Stopped,
+                };
+            }
+            Input::Repair { key, file } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run.is_some() {
+                    return Err(Error::Busy);
+                }
+                entry.job.repair_file = file;
+                entry.job.complete = false;
+                entry.job.downloaded = 0;
+                entry.job.intent = Intent::Enabled;
             }
             Input::Stop(key) => {
                 let i = self.index(&key)?;
@@ -132,6 +191,10 @@ impl State {
                             entry.job.intent = Intent::Failed(reason);
                         }
                         entry.run = None;
+                    }
+                    Report::Completed { .. } if entry.job.repair_file.is_some() => {
+                        // Only a check of the original selection can complete the job.
+                        entry.job.intent = Intent::Stopped;
                     }
                     Report::Completed { downloaded } if !entry.job.complete => {
                         entry.job.complete = true;

@@ -41,6 +41,28 @@ fn pointer(app: &App, x: f32, y: f32, button: slint::platform::PointerEventButto
     slint::platform::update_timers_and_animations();
 }
 
+fn drag(app: &App, from: f32, to: f32) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let button = PointerEventButton::Left;
+    let at = |y| slint::LogicalPosition::new(280., y);
+    for event in [
+        WindowEvent::PointerMoved { position: at(from) },
+        WindowEvent::PointerPressed {
+            position: at(from),
+            button,
+        },
+        WindowEvent::PointerMoved { position: at(to) },
+        WindowEvent::PointerReleased {
+            position: at(to),
+            button,
+        },
+    ] {
+        app.window().dispatch_event(event);
+    }
+    slint::platform::update_timers_and_animations();
+    assert!(!app.get_dragging());
+}
+
 #[test]
 fn desktop_views() -> Result<()> {
     slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
@@ -92,6 +114,7 @@ fn desktop_views() -> Result<()> {
         .into_iter()
         .enumerate()
         .map(|(i, (name, size, pct, state, down, up, eta))| Row {
+            number: i as i32 + 1,
             key: i.to_string().into(),
             name: name.into(),
             size: size.into(),
@@ -151,6 +174,22 @@ fn desktop_views() -> Result<()> {
     app.set_summary("Активных загрузок   1 из 1".into());
     capture(&app, "light")?;
     let first = app.get_current();
+    click(&app, 620., 42.);
+    assert!(matches!(rx.try_recv(),Ok(Command::Verify(key)) if key=="0"));
+    click(&app, 330., 115.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Sort(1))));
+    app.set_sort_column(1);
+    drag(&app, 242., 154.);
+    assert!(rx.try_recv().is_err());
+    click(&app, 225., 115.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Sort(0))));
+    app.set_sort_column(0);
+    drag(&app, 242., 154.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Select(k)) if k=="2"));
+    assert!(
+        matches!(rx.try_recv(),Ok(Command::Queue(Input::Reorder{key,target})) if key=="2" && target=="0")
+    );
+    app.set_current(first.clone());
     click(&app, 65., 41.);
     assert_eq!(app.get_modal(), 7);
     capture(&app, "about")?;
@@ -160,7 +199,7 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_current().key.as_str(), "1");
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
     capture(&app, "menu")?;
-    click(&app, 460., 506.);
+    click(&app, 460., 576.);
     assert_eq!(app.get_modal(), 6);
     assert_eq!(app.get_remove_row().key.as_str(), "1");
     assert!(!app.get_with_files());
@@ -191,20 +230,37 @@ fn desktop_views() -> Result<()> {
     click(&app, 389., 445.);
     assert!(matches!(rx.try_recv(), Ok(Command::Column(-1))));
     assert_eq!(app.get_menu(), 0);
-    app.set_lines(view::model(vec![Line {
+    let mut files = vec![Line {
         name: "Ubuntu 24.04.2 LTS.iso".into(),
-        value: "4,0 ГБ из 5,9 ГБ".into(),
+        value: "Загрузка".into(),
+        size: "5,9 ГБ".into(),
+        progress: "68%".into(),
         file: true,
         selected: true,
         path: r"C:\Downloads\ubuntu.iso".into(),
-    }]));
+        ..Default::default()
+    }];
+    for i in 1..16 {
+        let missing = i == 1;
+        files.push(Line {
+            name: format!("Документация / Выпуск {i:02} · Руководство по настройке и использованию системы с дополнительными материалами.pdf").into(),
+            id:i, size:"14,2 МБ".into(),progress:"—".into(),file:true,selected:missing,missing,problem:missing,
+            value:if missing {"Отсутствует"} else {"Пропущен"}.into(),
+            ..Default::default()
+        });
+    }
+    app.set_lines(view::model(files));
     app.set_tab(1);
     capture(&app, "files")?;
-    right(&app, 329., 624.);
+    app.window().set_size(LogicalSize::new(930., 600.));
+    capture(&app, "files-compact")?;
+    app.window().set_size(LogicalSize::new(1240., 762.));
+    slint::platform::update_timers_and_animations();
+    right(&app, 329., 646.);
     assert_eq!(app.get_menu(), 2);
     capture(&app, "files-menu")?;
     assert!(!delete_shortcut(&app, ModifiersState::empty()));
-    click(&app, 430., 654.);
+    click(&app, 430., 619.);
     assert_eq!(app.get_modal(), 9);
     assert!(
         matches!(rx.try_recv(),Ok(Command::Locks(path,1)) if path.to_string_lossy()==r"C:\Downloads\ubuntu.iso")
@@ -214,6 +270,10 @@ fn desktop_views() -> Result<()> {
     app.set_lock_users(view::model(vec!["Проводник   ·   PID 4820".into()]));
     capture(&app, "locks")?;
     app.invoke_cancel();
+    right(&app, 329., 676.);
+    assert_eq!(app.get_menu(), 2);
+    click(&app, 430., 653.);
+    assert!(matches!(rx.try_recv(),Ok(Command::Repair(k,Some(1))) if k=="0"));
     app.set_tab(0);
     click(&app, 419., 42.);
     assert!(matches!(rx.try_recv(),Ok(Command::Queue(Input::Stop(key))) if key=="0"));
@@ -262,15 +322,28 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_modal(), 3);
     assert!(matches!(rx.try_recv(), Ok(Command::Decline)));
     app.set_modal(3);
+    app.set_subfolder_name("Файлы для проверки".into());
+    capture(&app, "choose-flat")?;
+    click(&app, 225., 221.);
+    assert!(app.get_subfolder());
+    i_slint_backend_testing::testing_backend::mock_elapsed_time(350);
     capture(&app, "choose")?;
     app.invoke_action("confirm".into());
-    assert!(matches!(rx.try_recv(),Ok(Command::Confirm(_,ids)) if ids==vec![2]));
+    assert!(matches!(rx.try_recv(),Ok(Command::Confirm(_,ids,true)) if ids==vec![2]));
     app.set_pending_action(false);
     app.set_modal(8);
     app.invoke_action("overwrite".into());
     app.invoke_action("overwrite".into());
     assert!(matches!(rx.try_recv(), Ok(Command::Overwrite)));
     assert!(rx.try_recv().is_err());
+    app.set_modal(0);
+    app.set_pending_action(false);
+    let (events, actions) = std::sync::mpsc::channel();
+    app.on_row_action(move |name, row, _| events.send((name, row.key)).unwrap());
+    capture(&app, "compact")?;
+    click(&app, 280., 198.);
+    click(&app, 280., 198.);
+    assert!(matches!(actions.try_recv(),Ok((name,key)) if name=="folder" && key=="1"));
     app.hide()?;
     Ok(())
 }
