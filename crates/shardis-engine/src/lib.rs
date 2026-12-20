@@ -5,4 +5,5 @@
 pub mod picker;
 pub mod pieces;
 pub mod storage;
+pub mod tracker;
 pub mod wire;

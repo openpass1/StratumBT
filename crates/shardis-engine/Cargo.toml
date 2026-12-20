@@ -9,9 +9,14 @@ description = "Shardis experimental BitTorrent v1 engine"
 workspace = true
 
 [dependencies]
+data-encoding = "2"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 ring = "0.17"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+url = "2"
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tempfile = "3"

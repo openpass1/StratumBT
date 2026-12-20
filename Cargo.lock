@@ -5461,10 +5461,15 @@ dependencies = [
 name = "shardis-engine"
 version = "0.2.0-alpha.5"
 dependencies = [
+ "data-encoding",
+ "percent-encoding",
+ "reqwest",
  "ring",
+ "rustls",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
