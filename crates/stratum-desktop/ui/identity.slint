@@ -3,7 +3,10 @@ import { Label, Colors, Panel } from "controls.slint";
 export component Wordmark inherits HorizontalLayout {
     in property <int> brand;
     in property <length> size: 33px;
-    out property <image> mark: brand == 1 ? @image-url("icons/sparsis.svg") : brand == 2 ? @image-url("icons/shardis.svg") : @image-url("icons/stratum.svg");
+    // A dense network needs a different number of nodes at each size.
+    out property <image> mark: brand == 1 ? @image-url("icons/sparsis-small.svg") : brand == 2 ? @image-url("icons/shardis.svg") : @image-url("icons/stratum.svg");
+    out property <image> detail-mark: brand == 1 ? @image-url("icons/sparsis.svg") : mark;
+    out property <image> tray-mark: brand == 1 ? @image-url("icons/sparsis-tray.svg") : mark;
     out property <string> product: brand == 1 ? "Sparsis" : brand == 2 ? "Shardis" : "StratumBiT";
     cross-axis-alignment: center;
     alignment: start;

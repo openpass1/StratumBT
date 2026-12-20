@@ -35,6 +35,8 @@
 
 ![Sparsis и Shardis в светлом и тёмном оформлении, в том числе при размере значка 16 пикселей](docs/identities.png)
 
+Для Sparsis используются три прозрачных SVG в сине-бирюзовой палитре. В [окне «О программе»](docs/brands.png) показана [подробная сеть](crates/stratum-desktop/ui/icons/sparsis.svg). Для [панели приложения](crates/stratum-desktop/ui/icons/sparsis-small.svg) и [значка трея](crates/stratum-desktop/ui/icons/sparsis-tray.svg) количество узлов уменьшено. [Знак Shardis](crates/stratum-desktop/ui/icons/shardis.svg) собирается из шести фрагментов с прозрачным центром.
+
 Нажмите на логотип слева вверху или откройте **Настройки → Оформление → Логотип и название**. Для сравнения доступны StratumBiT, Sparsis и Shardis. Название и значок окна и трея меняются сразу. Выбор сохраняется. По умолчанию остаётся StratumBiT. Для всех вариантов используются общий профиль, очередь и каналы обновлений.
 
 ## Обновления

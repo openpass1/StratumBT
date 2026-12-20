@@ -1,13 +1,9 @@
 <svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-  <defs>
-    <linearGradient id="navy" x2=".8" y2="1"><stop stop-color="#174679"/><stop offset="1" stop-color="#11163e"/></linearGradient>
-  </defs>
-  <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#navy)"/>
-  <path d="M32 6 51.9 17.5 40.3 24.2 20.5 12.7Z" fill="#40c3ff"/><path d="M32 6 40.3 24.2 20.5 12.7Z" fill="#6cdeff"/>
-  <path d="M54.5 19.3 54.5 42 42.8 35.2 42.8 26Z" fill="#946cf8"/><path d="M54.5 19.3 54.5 42 42.8 26Z" fill="#c68aff"/>
-  <path d="M54.5 45.4 34 57.4 34 43.8 42.8 38.6Z" fill="#4fcdbf"/><path d="M54.5 45.4 34 43.8 42.8 38.6Z" fill="#80f2d5"/>
-  <path d="M31 57.4 11.1 46 22.8 39.2 31 43.8Z" fill="#6577ec"/><path d="M31 57.4 11.1 46 22.8 39.2Z" fill="#9591ff"/>
-  <path d="M9 43.7 9 21.3 20.6 28 20.6 37Z" fill="#488eee"/><path d="M9 43.7 9 21.3 20.6 37Z" fill="#62c1ff"/>
-  <path d="M10.8 18.8 17.6 14.6 30 21.7 21.7 26.4Z" fill="#5be8cd"/>
-  <path d="M24.6 28.1 32.5 23.4 40 27.8 40 36.1 32.5 40.5 24.6 36.1Z" fill="#15204b"/>
+  <title>Shardis</title>
+  <path d="M32 1 56.7 15.3 42.6 23.4 17.9 9.2Z" fill="#189bf7"/><path d="M32 1 42.6 23.4 17.9 9.2Z" fill="#39cadd"/>
+  <path d="M58.85 18.1 58.85 44.9 44.6 36.8 44.6 26.4Z" fill="#265ded"/><path d="M58.85 18.1 58.85 44.9 44.6 26.4Z" fill="#238af9"/>
+  <path d="M57 48 33.6 62 33.6 45.4 42.6 40.1Z" fill="#16afd8"/><path d="M57 48 33.6 45.4 42.6 40.1Z" fill="#39cadd"/>
+  <path d="M30.4 62 7 48.5 21.4 40.1 30.4 45.4Z" fill="#2857ec"/><path d="M30.4 62 7 48.5 21.4 40.1Z" fill="#238af9"/>
+  <path d="M5.15 45.6 5.15 19.2 19.4 27.3 19.4 37.2Z" fill="#197be9"/><path d="M5.15 45.6 5.15 19.2 19.4 37.2Z" fill="#16b3df"/>
+  <path d="M6.4 16.3 14.5 11.6 29.6 20.2 21.2 25Z" fill="#25c6d9"/>
 </svg>

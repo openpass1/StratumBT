@@ -15,7 +15,7 @@ export struct Options {
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
 export component App inherits Window {
-    title: logo.product; icon: logo.mark;
+    title: logo.product; icon: logo.tray-mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
     default-font-family: "Segoe UI"; default-font-size: 13px;
@@ -97,7 +97,7 @@ export component App inherits Window {
         Colors.accent = prefs.accent;
         Colors.motion = prefs.motion;
     }
-    changed prefs => { style(); rebrand(logo.mark,logo.product); }
+    changed prefs => { style(); rebrand(logo.tray-mark,logo.product); }
     init => { style(); }
     public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
     public function cancel() {
@@ -211,7 +211,7 @@ export component App inherits Window {
         TouchArea { clicked => { root.cancel(); } }
         Panel {
             width: 596px;
-            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 5 || root.modal == 7 || root.modal == 8 ? 415px : root.modal == 6 ? 300px : 265px;
+            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 7 ? 460px : root.modal == 5 || root.modal == 8 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
                 padding: 23px; spacing: 15px;
@@ -368,8 +368,16 @@ export component App inherits Window {
                 }
                 if root.modal == 7: VerticalLayout {
                     spacing: 9px;
-                    Label { text: logo.product + "  " + root.version; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
-                    Hint { text: "Windows x64   ·   librqbit 9.1   ·   Apache License 2.0"; horizontal-alignment: center; }
+                    HorizontalLayout {
+                        height: 94px; alignment: center; cross-axis-alignment: center; spacing: 22px;
+                        Image { width: 90px; height: 90px; source: logo.detail-mark; }
+                        VerticalLayout {
+                            spacing: 4px; alignment: center;
+                            Label { text: logo.product; font-size: 25px; letter-spacing: -0.5px; font-weight: 700; }
+                            Label { text: root.version + "   ·   Windows x64"; }
+                            Hint { text: "librqbit 9.1   ·   Apache License 2.0"; }
+                        }
+                    }
                     Rule {}
                     Hint { text: "Варианты оформления   ·   Выбор сохранится сразу"; }
                     BrandPicker { brand: root.prefs.brand; select(i) => { root.brand(i); } }

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
+  <title>Sparsis</title>
+  <defs>
+    <linearGradient id="link" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#2857ec"/><stop offset=".5" stop-color="#238af9"/><stop offset="1" stop-color="#25c6d9"/>
+    </linearGradient>
+  </defs>
+  <path fill="none" stroke="url(#link)" opacity=".8" stroke-width="1.75" stroke-linejoin="round" d="M3 19 13 9 10 18 3 19 9 28 10 18 19 20 9 28 16 32 19 20 13 9 20 3 23 12 13 9M6 10 13 9M19 20 23 12 30 7 28 18 23 12M28 18 37 19 32 28 28 18 19 20 24 28 28 18M16 32 24 28 32 28M16 32 21 37 24 28 28 34M34 12 28 18"/>
+  <g fill="#2857ec">
+    <circle cx="3" cy="19" r="2.65"/><circle cx="10" cy="18" r="2.9"/>
+    <circle cx="13" cy="9" r="3.45"/><circle cx="16" cy="32" r="3.25"/>
+    <circle cx="21" cy="37" r="2.25"/><circle cx="28" cy="34" r="2.05"/>
+  </g>
+  <g fill="#238af9">
+    <circle cx="6" cy="10" r="2.1"/><circle cx="20" cy="3" r="2.6"/>
+    <circle cx="19" cy="20" r="3.55"/><circle cx="24" cy="28" r="2.95"/>
+    <circle cx="32" cy="28" r="3.1"/><circle cx="5" cy="25" r="1.15"/>
+  </g>
+  <g fill="#18bfd5">
+    <circle cx="9" cy="28" r="3.1"/><circle cx="23" cy="12" r="3"/>
+    <circle cx="30" cy="7" r="2.9"/><circle cx="28" cy="18" r="3.35"/>
+    <circle cx="34" cy="12" r="1.9"/><circle cx="37" cy="19" r="2.65"/>
+    <circle cx="26" cy="3" r="1.25"/>
+  </g>
+</svg>

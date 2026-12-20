@@ -12,20 +12,22 @@ slint::slint! {
         for i in 2: sample := Rectangle {
             x: i * 470px; width: 470px;
             property <image> mark: i == 0 ? @image-url("../ui/icons/sparsis.svg") : @image-url("../ui/icons/shardis.svg");
+            property <image> small: i == 0 ? @image-url("../ui/icons/sparsis-small.svg") : mark;
+            property <image> tray: i == 0 ? @image-url("../ui/icons/sparsis-tray.svg") : mark;
             property <string> name: i == 0 ? "Sparsis" : "Shardis";
             Image { x: 42px; y: 33px; width: 116px; height: 116px; source: parent.mark; }
             Text { x: 183px; y: 49px; text: parent.name; font-size: 41px; font-weight: 700; letter-spacing: -1px; color: #172541; }
-            Text { x: 185px; y: 108px; text: i == 0 ? "Сеть из связанных узлов" : "Целое из фрагментов"; font-size: 16px; color: #506583; }
+            Text { x: 185px; y: 108px; text: i == 0 ? "Распределённая сеть" : "Целое из фрагментов"; font-size: 16px; color: #506583; }
             Rectangle {
                 height: 100px; y: 182px; background: #101933;
                 HorizontalLayout {
                     padding-left: 46px; padding-right: 51px; spacing: 12px; cross-axis-alignment: center;
-                    Image { width: 34px; height: 34px; source: sample.mark; }
+                    Image { width: 34px; height: 34px; source: sample.small; }
                     Text { text: sample.name; color: #eef4ff; font-size: 23px; font-weight: 700; letter-spacing: -0.5px; horizontal-stretch: 1; }
-                    Image { width: 24px; height: 24px; source: sample.mark; }
+                    Image { width: 24px; height: 24px; source: sample.small; }
                     Text { text: "24"; font-size: 12px; color: #a4b7da; }
                     Rectangle { width: 4px; }
-                    Image { width: 16px; height: 16px; source: sample.mark; }
+                    Image { width: 16px; height: 16px; source: sample.tray; }
                     Text { text: "16"; font-size: 12px; color: #a4b7da; }
                 }
             }
@@ -198,7 +200,7 @@ fn desktop_views() -> Result<()> {
     click(&app, 65., 41.);
     assert_eq!(app.get_modal(), 7);
     capture(&app, "brands")?;
-    click(&app, 810., 408.);
+    click(&app, 810., 431.);
     assert!(matches!(rx.try_recv(), Ok(Command::Brand(2))));
     app.invoke_cancel();
     prefs.brand = 2;
