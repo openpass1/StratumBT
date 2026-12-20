@@ -186,13 +186,23 @@ async fn transfer(seed: bool) -> Result<()> {
         let ((mut source, mut receiver), ()) = tokio::try_join!(
             first_piece(listener, address, hash, &data),
             first_upload(&mut engine, run)
-        )?;
-        send_piece(&mut source, 1, &data[BLOCK..]).await?;
+        )
+        .context("exchanging the first piece while downloading")?;
+        send_piece(&mut source, 1, &data[BLOCK..])
+            .await
+            .context("sending the tail upstream")?;
 
         // No queue ticks here. The final HAVE can precede permission to
         // seed. Queue a real request on this same connection in both cases.
-        assert_eq!(frame(&mut receiver).await?, [4, 0, 0, 0, 1]);
-        ask(&mut receiver, 1, TAIL).await?;
+        assert_eq!(
+            frame(&mut receiver)
+                .await
+                .context("waiting for final HAVE")?,
+            [4, 0, 0, 0, 1]
+        );
+        ask(&mut receiver, 1, TAIL)
+            .await
+            .context("requesting the tail")?;
         let mut ticks = interval(Duration::from_millis(20));
         loop {
             ticks.tick().await;
@@ -212,9 +222,17 @@ async fn transfer(seed: bool) -> Result<()> {
             assert_eq!(entry.status(), Status::Seeding);
             assert_eq!(entry.run_id(), Some(run));
             assert_eq!(engine.pieces(run)?, [true, true]);
-            expect_piece(&mut receiver, 1, &data[BLOCK..]).await?;
-            receiver.shutdown().await?;
-            assert_eq!(receiver.read(&mut [0]).await?, 0);
+            expect_piece(&mut receiver, 1, &data[BLOCK..])
+                .await
+                .context("receiving the entire tail on the original connection")?;
+            // Once all bytes have been verified, let the client disconnect.
+            // Winsock can reset a half-closed socket instead of replying with
+            // FIN. Check the server's cleanup and counters independently.
+            drop(receiver);
+            while !state.connected().is_empty() {
+                state.snapshot()?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             assert_eq!(state.snapshot()?.uploaded_bytes, data.len() as u64);
         } else {
             assert_eq!(entry.status(), Status::Stopped);
@@ -239,7 +257,12 @@ async fn transfer(seed: bool) -> Result<()> {
     timeout(Duration::from_secs(5), engine.shutdown())
         .await
         .context("shutdown stalled")??;
-    transfer.context("live upload stalled")??;
+    transfer.context("live upload stalled")?.with_context(|| {
+        format!(
+            "live upload (seed={seed}), server error: {:?}",
+            state.snapshot().err()
+        )
+    })?;
     assert_eq!(fs::read(target.join("out.bin"))?, data);
     Ok(())
 }
