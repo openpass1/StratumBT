@@ -1,0 +1,37 @@
+name: Prepare Windows release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Match the tag to the version embedded in the updater
+        shell: pwsh
+        run: |
+          $metadata = cargo +stable metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'stratumbit').version
+          if (!$version -or $version.Contains('+') -or $env:GITHUB_REF_NAME -cne "v$version") {
+            throw 'Tag must match v<Cargo version> without build metadata'
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - run: cargo +stable build -p stratumbit --locked --release
+      - name: Prepare a draft for manual review and publication
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $asset = "StratumBiT-$env:VERSION-windows-x64.exe"
+          Copy-Item target/release/stratumbit.exe $asset
+          $flags = @('--draft', '--verify-tag', '--generate-notes')
+          if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
+          gh release create $env:GITHUB_REF_NAME $asset @flags

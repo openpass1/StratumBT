@@ -1,0 +1,458 @@
+use std::{collections::VecDeque, num::NonZeroU32, path::Path};
+
+use anyhow::{Result, ensure};
+use librqbit::{Api, TorrentStatsState};
+use slint::{Model, ModelRc, SharedString, VecModel};
+use stratum_core::{Palette, Settings, Status, Theme, UpdateChannel};
+use stratumbit::engine::{Engine, now};
+
+use crate::{App, Line, Options, Row, Sample};
+
+pub fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn num(n: Option<NonZeroU32>) -> i32 {
+    n.map_or(0, |n| n.get() as i32)
+}
+
+pub fn prefs(s: &Settings) -> Options {
+    Options {
+        limit: num(s.max_downloads),
+        smart: s.smart_queue,
+        idle: s.idle_secs.get() as i32,
+        retry: s.retry_secs.get() as i32,
+        start: s.auto_start,
+        seed: s.seed_after_completion,
+        download: num(s.download_kib_per_sec),
+        upload: num(s.upload_kib_per_sec),
+        folder: s.default_directory.as_deref().unwrap_or_default().into(),
+        theme: match s.theme {
+            Theme::System => 0,
+            Theme::Light => 1,
+            Theme::Dark => 2,
+        },
+        accent: s.palette as i32,
+        motion: s.animations,
+        map: s.piece_map,
+        card: s.show_card,
+        tray: s.minimize_to_tray,
+        preview: s.update_channel == UpdateChannel::PreRelease,
+        automatic: s.check_updates,
+    }
+}
+
+pub fn settings(p: Options) -> Result<Settings> {
+    ensure!(
+        Path::new(p.folder.as_str()).is_absolute() && Path::new(p.folder.as_str()).is_dir(),
+        "Выберите существующую папку загрузок"
+    );
+    ensure!(
+        [p.download, p.upload]
+            .iter()
+            .all(|n| *n == 0 || (16..=4194303).contains(n)),
+        "Допустимый лимит от 16 до 4 194 303 КиБ/с или 0"
+    );
+    let mut s = Settings {
+        max_downloads: NonZeroU32::new(p.limit as u32),
+        smart_queue: p.smart,
+        auto_start: p.start,
+        seed_after_completion: p.seed,
+        download_kib_per_sec: NonZeroU32::new(p.download as u32),
+        upload_kib_per_sec: NonZeroU32::new(p.upload as u32),
+        default_directory: Some(p.folder.to_string()),
+        theme: match p.theme {
+            1 => Theme::Light,
+            2 => Theme::Dark,
+            _ => Theme::System,
+        },
+        palette: match p.accent {
+            1 => Palette::Graphite,
+            2 => Palette::Emerald,
+            3 => Palette::Indigo,
+            4 => Palette::Neutral,
+            _ => Palette::Ocean,
+        },
+        animations: p.motion,
+        piece_map: p.map,
+        show_card: p.card,
+        minimize_to_tray: p.tray,
+        update_channel: if p.preview {
+            UpdateChannel::PreRelease
+        } else {
+            UpdateChannel::Stable
+        },
+        check_updates: p.automatic,
+        ..Default::default()
+    };
+    s.idle_secs = NonZeroU32::new(p.idle.max(1) as u32).unwrap();
+    s.retry_secs = NonZeroU32::new(p.retry.max(1) as u32).unwrap();
+    Ok(s)
+}
+
+pub fn bytes(n: u64) -> String {
+    let mut v = n as f64;
+    let mut units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"].into_iter();
+    let mut unit = units.next().unwrap();
+    while v >= 1024.0
+        && let Some(next) = units.next()
+    {
+        v /= 1024.;
+        unit = next;
+    }
+    if v >= 100. || v.fract() < 0.05 {
+        format!("{v:.0} {unit}")
+    } else {
+        format!("{v:.1} {unit}").replace('.', ",")
+    }
+}
+
+fn speed(n: u64) -> SharedString {
+    if n == 0 {
+        "—".into()
+    } else {
+        format!("{}/с", bytes(n)).into()
+    }
+}
+
+fn time(n: u64) -> String {
+    if n >= 3600 {
+        format!("{} ч {} м", n / 3600, n % 3600 / 60)
+    } else if n >= 60 {
+        format!("{} м {} с", n / 60, n % 60)
+    } else {
+        format!("{n} с")
+    }
+}
+
+#[derive(Default)]
+pub struct View {
+    pub key: String,
+    pub filter: i32,
+    pub tab: i32,
+    history: VecDeque<(u64, u64)>,
+}
+
+struct Snapshot {
+    rows: Vec<Row>,
+    current: Row,
+    counts: Vec<i32>,
+    lines: Vec<Line>,
+    pieces: Vec<f32>,
+    down: u64,
+    up: u64,
+    space: String,
+    summary: String,
+    history: Vec<Sample>,
+}
+
+fn line(name: impl Into<SharedString>, value: impl Into<SharedString>) -> Line {
+    Line {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+impl View {
+    fn snapshot(&mut self, engine: &Engine, sample: bool) -> Snapshot {
+        let s = engine.queue.settings();
+        let mut counts = vec![0; 6];
+        let (mut down, mut up) = (0, 0);
+        let mut rows = vec![];
+        let entries = engine.queue.entries();
+        let eligible =
+            |e: &&stratum_core::Entry| matches!(e.status(), Status::Downloading | Status::Queued);
+        let first = entries.iter().find(eligible).map(|e| &e.torrent().key);
+        let last = entries.iter().rfind(eligible).map(|e| &e.torrent().key);
+        for entry in entries {
+            let t = entry.torrent();
+            let status = entry.status();
+            let meta = engine.meta.get(&t.key);
+            let total = meta.map_or(0, |m| m.selected_size(&t.files));
+            let handle = entry.run_id().and_then(|id| engine.active.get(&id));
+            let stats = handle.map(|h| h.stats());
+            let checking = stats.as_ref().is_some_and(|s| {
+                matches!(
+                    s.state,
+                    TorrentStatsState::Initializing { .. } | TorrentStatsState::Paused
+                )
+            });
+            let live = stats.as_ref().and_then(|s| s.live.as_ref());
+            let d = live.map_or(0, |l| l.download_speed.as_bytes());
+            let u = live.map_or(0, |l| l.upload_speed.as_bytes());
+            let peers = live.map_or(0, |l| l.snapshot.peer_stats.live);
+            down += d;
+            up += u;
+            let (state, label) = match status {
+                Status::Downloading => (1, "Загрузка"),
+                Status::Queued => (2, "В очереди"),
+                Status::RetryAt(_) => (2, "Ожидание"),
+                Status::Seeding => (3, "Раздача"),
+                Status::Stopping => (4, "Остановка"),
+                Status::Stopped => (
+                    4,
+                    if entry.complete() {
+                        "Готово"
+                    } else {
+                        "Остановлено"
+                    },
+                ),
+                Status::Failed(_) => (5, "Ошибка"),
+            };
+            counts[0] += 1;
+            counts[state] += 1;
+            if self.filter != 0 && self.filter != state as i32 {
+                continue;
+            }
+            let stored = entry.downloaded().min(total);
+            let path = t.directory.as_deref().unwrap_or_default();
+            let note = match status {
+                Status::RetryAt(at) => format!(
+                    "Нет новых данных. Возврат в очередь через {}",
+                    time(at.saturating_sub(now()))
+                ),
+                Status::Failed(msg) => msg.to_string(),
+                _ if checking => "Проверяем файлы на диске".into(),
+                Status::Queued => "Ожидает свободного места в очереди".into(),
+                Status::Downloading if peers == 0 => "Поиск пиров…".into(),
+                _ => format!("Папка загрузки   ·   {path}"),
+            };
+            let progress = if total > 0 {
+                stored as f64 / total as f64
+            } else {
+                0.0
+            };
+            let movable = eligible(&entry);
+            rows.push(Row {
+                key: t.key.as_str().into(),
+                name: meta.map_or(t.key.as_str(), |m| m.name.as_str()).into(),
+                size: bytes(total).into(),
+                downloaded: bytes(stored).into(),
+                progress: progress as f32,
+                percent: format!(
+                    "{}%",
+                    if entry.complete() {
+                        100
+                    } else {
+                        (progress * 100.).floor().min(99.) as u32
+                    }
+                )
+                .into(),
+                state: state as i32,
+                status: if checking { "Проверка" } else { label }.into(),
+                down: speed(d),
+                up: speed(u),
+                eta: if d == 0 || entry.complete() {
+                    "—".into()
+                } else {
+                    time((total - stored).div_ceil(d)).into()
+                },
+                path: path.into(),
+                note: note.into(),
+                peers: peers.to_string().into(),
+                resume: matches!(
+                    status,
+                    Status::Stopped | Status::RetryAt(_) | Status::Failed(_)
+                ),
+                stop: matches!(
+                    status,
+                    Status::Downloading | Status::Queued | Status::RetryAt(_) | Status::Seeding
+                ),
+                forget: entry.run_id().is_none(),
+                raise: movable && first != Some(&t.key),
+                lower: movable && last != Some(&t.key),
+            });
+        }
+        let current = rows
+            .iter()
+            .find(|r| r.key.as_str() == self.key)
+            .or_else(|| rows.first())
+            .cloned()
+            .unwrap_or_default();
+        self.key = current.key.to_string();
+        let mut pieces = vec![];
+        let mut lines = vec![];
+        if self.tab == 4 {
+            lines.extend(engine.log.iter().map(|msg| line(msg.as_str(), "")));
+        } else if let Some(entry) = entries.iter().find(|e| e.torrent().key == self.key) {
+            let api = Api::new(engine.session.clone(), None);
+            let h = entry.run_id().and_then(|id| engine.active.get(&id));
+            let t = entry.torrent();
+            let meta = engine.meta.get(&self.key);
+            match self.tab {
+                0 if s.piece_map => {
+                    if let Some(handle) = h
+                        && let Ok((bits, len)) = api.api_dump_haves(handle.id().into())
+                    {
+                        let n = len as usize;
+                        // Bound the number of elements painted, even for large torrents.
+                        let step = n.div_ceil(320).max(1);
+                        pieces = bits[..n]
+                            .chunks(step)
+                            .map(|b| b.count_ones() as f32 / b.len() as f32)
+                            .collect();
+                    }
+                }
+                1 => {
+                    if let Some(m) = meta {
+                        let stats = h.map(|h| h.stats());
+                        for file in &m.files {
+                            let selected =
+                                t.files.is_empty() || t.files.binary_search(&file.id).is_ok();
+                            let count = stats
+                                .as_ref()
+                                .and_then(|s| s.file_progress.get(file.id as usize))
+                                .copied();
+                            let value = if !selected {
+                                "Пропустить".into()
+                            } else if let Some(n) = count {
+                                format!("{} из {}", bytes(n), bytes(file.size))
+                            } else {
+                                bytes(file.size)
+                            };
+                            lines.push(line(file.name.as_str(), value));
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(handle) = h
+                        && let Ok(snapshot) =
+                            api.api_peer_stats(handle.id().into(), Default::default())
+                    {
+                        for (addr, peer) in snapshot.peers {
+                            lines.push(line(
+                                format!("{addr}    {}", peer.client_name.unwrap_or_default()),
+                                format!(
+                                    "↓ {}     ↑ {}",
+                                    bytes(peer.counters.fetched_bytes),
+                                    bytes(peer.counters.uploaded_bytes)
+                                ),
+                            ));
+                        }
+                        lines.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+                    }
+                }
+                3 => {
+                    if let Some(m) = meta {
+                        lines.extend(m.trackers.iter().map(|host| line(host.as_str(), "")));
+                    }
+                }
+                _ => (),
+            }
+        }
+        if self.tab != 0 && lines.is_empty() {
+            lines.push(line(
+                match self.tab {
+                    2 => "Нет подключённых пиров",
+                    3 => "Трекеры не указаны",
+                    4 => "Событий пока нет",
+                    _ => "Метаданные недоступны",
+                },
+                "",
+            ));
+        }
+        if sample || self.history.is_empty() {
+            self.history.push_back((down, up));
+            if self.history.len() > 60 {
+                self.history.pop_front();
+            }
+        }
+        let scale = self
+            .history
+            .iter()
+            .map(|&(d, u)| d.max(u))
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let mut history = vec![Sample::default(); 60 - self.history.len()];
+        history.extend(self.history.iter().map(|&(d, u)| Sample {
+            down: d as f32 / scale,
+            up: u as f32 / scale,
+        }));
+        let folder = if current.path.is_empty() {
+            s.default_directory.as_deref().unwrap_or_default()
+        } else {
+            current.path.as_str()
+        };
+        let space = fs2::available_space(folder)
+            .map(bytes)
+            .unwrap_or_else(|_| "—".into());
+        let limit = s
+            .max_downloads
+            .map_or_else(|| "∞".into(), |n| n.to_string());
+        let summary = format!("Активных загрузок   {} из {limit}", counts[1]);
+        Snapshot {
+            rows,
+            current,
+            counts,
+            lines,
+            pieces,
+            down,
+            up,
+            space,
+            summary,
+            history,
+        }
+    }
+
+    pub fn render(&mut self, engine: &Engine, ui: &slint::Weak<App>, sample: bool) {
+        let snap = self.snapshot(engine, sample);
+        let options = prefs(engine.queue.settings());
+        let (filter, tab) = (self.filter, self.tab);
+        let _ = ui.upgrade_in_event_loop(move |app| {
+            if app.get_prefs() != options {
+                app.set_prefs(options);
+            }
+            app.set_filter(filter);
+            app.set_tab(tab);
+            app.set_current(snap.current);
+            let rows = app.get_rows();
+            if rows.row_count() != snap.rows.len() {
+                app.set_rows(model(snap.rows));
+            } else {
+                for (idx, row) in snap.rows.into_iter().enumerate() {
+                    if rows.row_data(idx).as_ref() != Some(&row) {
+                        rows.set_row_data(idx, row);
+                    }
+                }
+            }
+            if !app.get_lines().iter().eq(snap.lines.iter().cloned()) {
+                app.set_lines(model(snap.lines));
+            }
+            if !app.get_pieces().iter().eq(snap.pieces.iter().copied()) {
+                app.set_pieces(model(snap.pieces));
+            }
+            app.set_counts(model(snap.counts));
+            app.set_history(model(snap.history));
+            app.set_down(format!("{}/с", bytes(snap.down)).into());
+            app.set_up(format!("{}/с", bytes(snap.up)).into());
+            app.set_space(snap.space.into());
+            app.set_summary(snap.summary.into());
+        });
+    }
+}
+
+pub fn graph(history: ModelRc<Sample>, down: slint::Color, up: slint::Color) -> slint::Image {
+    use std::fmt::Write;
+    let mut svg =
+        String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="153" height="58">"#);
+    for (upload, color) in [(false, down), (true, up)] {
+        let mut points = String::new();
+        for (i, s) in history.iter().enumerate() {
+            let v = if upload { s.up } else { s.down };
+            let _ = write!(points, "{:.2},{:.2} ", i as f32 * 153. / 59., 56. - v * 52.);
+        }
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            color.red(),
+            color.green(),
+            color.blue()
+        );
+        let _ = write!(
+            svg,
+            r#"<polygon points="0,58 {points}153,58" fill="{hex}" opacity="0.09"/><polyline points="{points}" stroke="{hex}" stroke-width="1.6" stroke-linejoin="round" fill="none"/>"#
+        );
+    }
+    svg.push_str("</svg>");
+    slint::Image::load_from_svg_data(svg.as_bytes()).unwrap_or_default()
+}

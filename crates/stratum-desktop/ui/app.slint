@@ -1,0 +1,321 @@
+import { ListView, LineEdit, CheckBox, ComboBox, SpinBox, Switch, Palette } from "std-widgets.slint";
+import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter } from "controls.slint";
+import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
+export { Row, Line, Sample }
+
+export struct Choice { name: string, size: string, checked: bool, id: int }
+export struct Options {
+    limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
+    upload: int, folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
+    card: bool, preview: bool, automatic: bool,
+}
+
+component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
+
+export component App inherits Window {
+    title: "StratumBiT"; icon: @image-url("icons/stratum.svg");
+    min-width: 930px; min-height: 600px;
+    preferred-width: 1240px; preferred-height: 762px;
+    default-font-family: "Segoe UI"; default-font-size: 13px;
+    background: Colors.bg;
+    in property <[Row]> rows;
+    in property <Row> current;
+    in property <[int]> counts;
+    in property <[float]> pieces;
+    in property <[Line]> lines;
+    in property <[Sample]> history;
+    in property <string> down;
+    in property <string> up;
+    in property <string> space;
+    in property <string> summary;
+    in property <int> filter;
+    in property <int> tab;
+    in property <Options> prefs;
+    in property <string> version;
+    in-out property <int> modal;
+    in-out property <string> error-message;
+    in-out property <string> magnet;
+    in-out property <string> folder;
+    in property <string> incoming;
+    in property <[Choice]> choices;
+    in property <string> selection;
+    in property <string> update-text;
+    in property <bool> update-ready;
+    in property <bool> updating;
+    in property <bool> checking;
+    in property <float> update-progress;
+    in-out property <Options> draft;
+    private property <int> settings-tab;
+    private property <length> details-height: 196px;
+    private property <length> card-width: 248px;
+    private property <bool> wide: root.width >= 1110px;
+    pure callback graph([Sample], color, color) -> image;
+    callback action(string);
+    callback select(string);
+    callback set-filter(int);
+    callback set-tab(int);
+    callback set-limit(int);
+    callback save(Options);
+    callback toggle-file(int,bool);
+
+    function style() {
+        Palette.color-scheme = prefs.theme == 1 ? ColorScheme.light : prefs.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
+        Colors.accent = prefs.accent;
+        Colors.motion = prefs.motion;
+    }
+    changed prefs => { style(); }
+    init => { style(); }
+    public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
+    public function cancel() {
+        if !updating { if modal == 2 || modal == 3 { action("cancel"); } modal = 0; error-message = ""; }
+    }
+
+    Rectangle { x: 0px; y: 0px; width: root.width; height: root.height; clip: true;
+    VerticalLayout { x: 0; y: 0; width: root.width; height: root.height;
+        padding: 11px; spacing: 9px;
+        HorizontalLayout {
+            height: 70px; spacing: 10px;
+            HorizontalLayout {
+                width: 177px; cross-axis-alignment: center; padding-left: 9px; alignment: start;
+                Image { source: @image-url("icons/stratum.svg"); width: 32px; height: 32px; }
+                Rectangle { width: 8px; }
+                Label { text: "Stratum"; font-size: 21px; font-weight: 700; }
+                Label { text: "BiT"; font-size: 21px; font-weight: 700; color: Colors.ink; }
+            }
+            Panel {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    padding: 7px; spacing: 3px;
+                    Tool { primary: true; width: 88px; label: "Добавить"; glyph: @image-url("icons/plus.svg"); clicked => { root.modal = 1; } }
+                    Tool { width: 94px; label: "Продолжить"; glyph: @image-url("icons/play.svg"); enabled: root.current.resume; clicked => { root.action("resume"); } }
+                    Tool { width: 58px; label: "Стоп"; danger: true; glyph: @image-url("icons/stop.svg"); enabled: root.current.stop; clicked => { root.action("stop"); } }
+                    VRule { cross-axis-self-alignment: center; height: 35px; }
+                    Tool { width: 59px; label: "Выше"; glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
+                    Tool { width: 59px; label: "Ниже"; glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
+                    Tool { width: 69px; label: "Убрать"; glyph: @image-url("icons/bin.svg"); enabled: root.current.forget; clicked => { root.modal = 6; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        width: 95px; spacing: 3px; alignment: center;
+                        Hint { text: "Одновременно"; font-size: 11px; horizontal-alignment: center; }
+                        ComboBox {
+                            min-width: 80px; preferred-width: 91px;
+                            model: ["∞", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", root.prefs.limit > 10 ? root.prefs.limit : "Ещё…"];
+                            current-index: min(root.prefs.limit, 11);
+                            selected(value) => { if self.current-index == 11 { root.show-settings(); self.current-index = min(root.prefs.limit, 11); } else { root.set-limit(self.current-index); } }
+                        }
+                    }
+                    VRule { cross-axis-self-alignment: center; height: 35px; }
+                    if root.wide: Tool { label: "Карточка"; glyph: @image-url("icons/card.svg"); selected: root.prefs.card; clicked => { root.action("card"); } }
+                    Tool { width: 84px; label: "Настройки"; glyph: @image-url("icons/settings.svg"); clicked => { root.show-settings(); } }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px; vertical-stretch: 1;
+            VerticalLayout {
+                width: 177px; spacing: 4px;
+                Sidebar { vertical-stretch: 1; counts: root.counts; active: root.filter; down: root.down; up: root.up; space: root.space; chart: root.graph(root.history, Colors.ink, Colors.green); select(i) => { root.set-filter(i); } }
+                Action { height: 33px; width: 177px; glyph: @image-url("icons/refresh.svg"); label: root.update-ready ? "Есть обновление" : "Обновления"; selected: root.update-ready; clicked => { root.modal = 5; } }
+            }
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Transfers { vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; select(key) => { root.select(key); } add => { root.modal = 1; } }
+                    TouchArea {
+                        height: 10px; mouse-cursor: row-resize;
+                        moved => { if self.pressed { root.details-height = clamp(root.details-height + self.pressed-y - self.mouse-y, 155px, root.height - 300px); } }
+                    }
+                    Details { height: min(root.details-height,root.height - 300px); item: root.current; pieces: root.pieces; lines: root.lines; tab: root.tab; summary: root.summary; change-tab(i) => { root.set-tab(i); } }
+                }
+                if root.prefs.card && root.wide: TouchArea {
+                    width: 10px; mouse-cursor: col-resize;
+                    moved => { if self.pressed { root.card-width = clamp(root.card-width + self.pressed-x - self.mouse-x, 218px, 342px); } }
+                }
+                if root.prefs.card && root.wide: Inspector { width: min(root.card-width, root.width - 865px); item: root.current; close => { root.action("card"); } }
+            }
+        }
+    }
+    }
+    if root.modal != 0: Rectangle {
+        background: #0c193c70;
+        TouchArea { clicked => { root.cancel(); } }
+        Panel {
+            width: 596px;
+            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 5 ? 405px : 265px;
+            TouchArea {}
+            VerticalLayout {
+                padding: 23px; spacing: 15px;
+                HorizontalLayout {
+                    height: 33px;
+                    Label {
+                        text: root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? "Убрать из списка?" : "Добавить торрент";
+                        font-weight: 650; font-size: 20px; horizontal-stretch: 1;
+                    }
+                    Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating; clicked => { root.cancel(); } }
+                }
+                if root.modal == 1: VerticalLayout {
+                    spacing: 12px;
+                    Action { label: "Открыть файл .torrent"; glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
+                    Hint { text: "Или вставьте magnet-ссылку с идентификатором BTIH"; }
+                    LineEdit { text <=> root.magnet; placeholder-text: "magnet:?xt=urn:btih:…"; accepted => { root.action("magnet"); } }
+                    HorizontalLayout { alignment: end;
+                        Action { primary: true; width: 140px; label: "Продолжить"; glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
+                    }
+                }
+                if root.modal == 2: VerticalLayout {
+                    spacing: 14px; alignment: center;
+                    Label { text: "Получаем метаданные…"; horizontal-alignment: center; }
+                    Hint { text: "При поиске пиров это может занять до 90 секунд."; horizontal-alignment: center; }
+                    HorizontalLayout { alignment: center;
+                        Action { label: "Отмена"; has-icon: false; selected: true; clicked => { root.cancel(); } }
+                    }
+                }
+                if root.modal == 3: VerticalLayout {
+                    spacing: 10px;
+                    Label { text: root.incoming; font-weight: 600; font-size: 15px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit { text <=> root.folder; placeholder-text: "Папка загрузки"; horizontal-stretch: 1; }
+                        Action { glyph: @image-url("icons/folder.svg"); label: "Обзор"; selected: true; clicked => { root.action("folder"); } }
+                    }
+                    HorizontalLayout {
+                        Hint { text: root.selection; horizontal-stretch: 1; }
+                        Action { height: 28px; label: "Все"; width: 57px; has-icon: false; clicked => { root.action("all"); } }
+                        Action { height: 28px; label: "Снять выбор"; width: 107px; has-icon: false; clicked => { root.action("none"); } }
+                    }
+                    Rule {}
+                    ListView {
+                        vertical-stretch: 1;
+                        for choice[i] in root.choices: Rectangle {
+                            height: 33px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                CheckBox { checked: choice.checked; toggled => { root.toggle-file(i,self.checked); } }
+                                Label { text: choice.name; horizontal-stretch: 1;
+                                    TouchArea { clicked => { root.toggle-file(i,!choice.checked); } }
+                                }
+                                Hint { text: choice.size; horizontal-alignment: right; }
+                            }
+                        }
+                    }
+                    Rule {}
+                    HorizontalLayout { height: 37px;
+                        Hint { text: "Существующие файлы останутся без изменений"; horizontal-stretch: 1; }
+                        Action { primary: true; label: "Добавить"; glyph: @image-url("icons/plus.svg"); width: 126px; clicked => { root.action("confirm"); } }
+                    }
+                }
+                if root.modal == 4: VerticalLayout {
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: 5px; height: 35px;
+                        for title[i] in ["Очередь","Загрузки","Оформление"]: Action {
+                            label: title; has-icon: false; selected: root.settings-tab == i;
+                            clicked => { root.settings-tab = i; }
+                        }
+                    }
+                    Rule {}
+                    if root.settings-tab == 0: VerticalLayout {
+                        spacing: 14px; alignment: start;
+                        HorizontalLayout {
+                            Label { text: "Одновременные загрузки   ·   0 без ограничений"; horizontal-stretch: 1; }
+                            SpinBox { width: 158px; minimum: 0; maximum: 999; value: root.draft.limit; edited(v) => { root.draft.limit = v; } }
+                        }
+                        Switch { text: "Умная очередь"; checked: root.draft.smart; toggled => { root.draft.smart = self.checked; } }
+                        Hint { text: "Если данные перестали поступать, место временно займёт следующая загрузка."; wrap: word-wrap; }
+                        HorizontalLayout {
+                            Label { text: "Передать место через, с"; horizontal-stretch: 1; }
+                            SpinBox { width: 158px; minimum: 1; maximum: 86400; enabled: root.draft.smart; value: root.draft.idle; edited(v) => { root.draft.idle = v; } }
+                        }
+                        HorizontalLayout {
+                            Label { text: "Вернуть в конец очереди через, с"; horizontal-stretch: 1; }
+                            SpinBox { width: 158px; minimum: 1; maximum: 86400; enabled: root.draft.smart; value: root.draft.retry; edited(v) => { root.draft.retry = v; } }
+                        }
+                    }
+                    if root.settings-tab == 1: VerticalLayout {
+                        spacing: 12px; alignment: start;
+                        Hint { text: "Папка по умолчанию"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit { text: root.draft.folder; edited(v) => { root.draft.folder = v; } horizontal-stretch: 1; }
+                            Action { glyph: @image-url("icons/folder.svg"); label: "Обзор"; selected: true; clicked => { root.action("folder"); } }
+                        }
+                        Switch { text: "Запускать новые загрузки автоматически"; checked: root.draft.start; toggled => { root.draft.start = self.checked; } }
+                        Switch { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled => { root.draft.seed = self.checked; } }
+                        Hint { text: "Лимиты скорости в КиБ/с   ·   0 без ограничений, минимум 16"; }
+                        HorizontalLayout {
+                            Label { text: "Приём"; horizontal-stretch: 1; }
+                            SpinBox { width: 158px; minimum: 0; maximum: 4194303; step-size: 16; value: root.draft.download; edited(v) => { root.draft.download = v; } }
+                        }
+                        HorizontalLayout {
+                            Label { text: "Отдача"; horizontal-stretch: 1; }
+                            SpinBox { width: 158px; minimum: 0; maximum: 4194303; step-size: 16; value: root.draft.upload; edited(v) => { root.draft.upload = v; } }
+                        }
+                    }
+                    if root.settings-tab == 2: VerticalLayout {
+                        spacing: 13px; alignment: start;
+                        HorizontalLayout {
+                            Label { text: "Тема"; horizontal-stretch: 1; }
+                            ComboBox { width: 180px; model: ["Как в Windows", "Светлая", "Тёмная"]; current-index: root.draft.theme; selected(_) => { root.draft.theme = self.current-index; } }
+                        }
+                        HorizontalLayout {
+                            Label { text: "Палитра"; horizontal-stretch: 1; }
+                            ComboBox { width: 180px; model: ["Океан", "Графит", "Изумруд", "Индиго", "Нейтральная"]; current-index: root.draft.accent; selected(_) => { root.draft.accent = self.current-index; } }
+                        }
+                        Switch { text: "Плавные переходы и живой индикатор загрузки"; checked: root.draft.motion; toggled => { root.draft.motion = self.checked; } }
+                        Switch { text: "Показывать карту частей"; checked: root.draft.map; toggled => { root.draft.map = self.checked; } }
+                        Switch { text: "Сворачивать в трей при закрытии окна"; checked: root.draft.tray; toggled => { root.draft.tray = self.checked; } }
+                        Hint { text: "StratumBiT " + root.version + "   ·   Made with Slint   ·   https://slint.dev"; }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    Rule {}
+                    HorizontalLayout { height: 37px;
+                        Action { label: "Обновления"; width: 140px; glyph: @image-url("icons/refresh.svg"); clicked => { root.modal = 5; } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Action { has-icon: false; label: "Отмена"; clicked => { root.cancel(); } }
+                        Action { has-icon: false; width: 120px; primary: true; label: "Сохранить"; clicked => { root.save(root.draft); } }
+                    }
+                }
+                if root.modal == 5: VerticalLayout {
+                    spacing: 13px;
+                    HorizontalLayout { height: 37px;
+                        Label { text: "StratumBiT " + root.version; font-weight: 600; horizontal-stretch: 1; }
+                        for channel[i] in ["Stable", "Pre-release"]: Action {
+                            width: 111px; label: channel; has-icon: false;
+                            selected: root.prefs.preview == (i == 1); enabled: !root.updating;
+                            clicked => { root.action(i == 1 ? "preview" : "stable"); }
+                        }
+                    }
+                    Hint { text: root.prefs.preview ? "Включены предварительные сборки. В них возможны ошибки." : "Только стабильные выпуски. Смена канала не понизит версию."; }
+                    Switch { text: "Проверять при запуске"; enabled: !root.updating; checked: root.prefs.automatic; toggled => { root.action("auto"); } }
+                    Rule {}
+                    Label { text: root.update-text; vertical-stretch: 1; wrap: word-wrap; }
+                    if root.updating: Meter { progress: root.update-progress; tone: Colors.ink; live: true; }
+                    HorizontalLayout { height: 37px;
+                        Action { width: 153px; glyph: @image-url("icons/refresh.svg"); label: "Проверить"; enabled: !root.checking && !root.updating; selected: true; clicked => { root.action("check"); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.update-ready: Action { width: 247px; glyph: @image-url("icons/download.svg"); label: "Обновить и перезапустить"; enabled: !root.updating; primary: true; clicked => { root.action("install"); } }
+                    }
+                }
+                if root.modal == 6: VerticalLayout {
+                    spacing: 12px;
+                    Label { text: root.current.name; font-weight: 600; }
+                    Hint { text: "Файлы на диске сохранятся."; }
+                    HorizontalLayout { height: 37px; alignment: end; spacing: 8px;
+                        Action { label: "Отмена"; has-icon: false; clicked => { root.cancel(); } }
+                        Action { label: "Убрать"; primary: true; has-icon: false; clicked => { root.action("forget"); } }
+                    }
+                }
+            }
+        }
+    }
+    if root.error-message != "": Panel {
+        y: root.height - 89px; width: 670px; height: 72px; border-color: Colors.red;
+        HorizontalLayout {
+            padding: 12px; spacing: 10px;
+            Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.red; }
+            Label { horizontal-stretch: 1; text: root.error-message; wrap: word-wrap; }
+            Action { width: 34px; glyph: @image-url("icons/close.svg"); clicked => { root.error-message = ""; } }
+        }
+    }
+}

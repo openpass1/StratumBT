@@ -1,0 +1,314 @@
+use std::{path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use librqbit::{DhtSessionConfig, ListenerOptions, Session, SessionOptions};
+use slint::Weak;
+use stratum_core::{Input, Queue, UpdateChannel};
+use stratumbit::{
+    engine::Engine,
+    metainfo::{self, Preview, Source},
+    update::{self, Update},
+};
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+    task::JoinSet,
+};
+
+use crate::{
+    App, Choice, Options,
+    view::{self, View},
+};
+
+pub type Sender = UnboundedSender<Command>;
+pub type Exit = Result<Option<tempfile::TempPath>>;
+
+pub enum Command {
+    Queue(Input),
+    Limit(i32),
+    Save(Options),
+    Card,
+    Select(String),
+    Tab(i32),
+    Filter(i32),
+    Inspect(Source),
+    Cancel,
+    Confirm(PathBuf, Vec<u32>),
+    Channel(UpdateChannel),
+    Auto,
+    Check,
+    Install,
+    Quit,
+}
+
+struct Worker {
+    engine: Engine,
+    ui: Weak<App>,
+    view: View,
+    pending: Option<Preview>,
+    previews: JoinSet<Result<Preview>>,
+    checks: JoinSet<Result<Option<Update>>>,
+    update: Option<Update>,
+    downloads: JoinSet<Result<tempfile::TempPath>>,
+}
+
+fn error(ui: &Weak<App>, err: anyhow::Error) {
+    let _ = ui.upgrade_in_event_loop(move |app| app.set_error_message(format!("{err:#}").into()));
+}
+
+impl Worker {
+    fn check(&mut self) {
+        let channel = self.engine.queue.settings().update_channel;
+        self.checks = JoinSet::new();
+        self.update = None;
+        let _ = self.ui.upgrade_in_event_loop(|app| {
+            app.set_update_text("Проверяем выпуски на GitHub…".into());
+            app.set_checking(true);
+            app.set_update_ready(false);
+        });
+        self.checks.spawn(update::check(channel));
+    }
+
+    fn checked(&mut self, result: Result<Option<Update>>) {
+        let text = match result {
+            Ok(Some(update)) => {
+                let channel = if update.preview {
+                    "Pre-release"
+                } else {
+                    "Stable"
+                };
+                let message = format!(
+                    "Доступна версия {} · {channel}\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.",
+                    update.version
+                );
+                self.update = Some(update);
+                message
+            }
+            Ok(None) => "Новых сборок для этого канала нет.".to_owned(),
+            Err(e) => format!("Не удалось проверить обновления. {e}"),
+        };
+        let ready = self.update.is_some();
+        let _ = self.ui.upgrade_in_event_loop(move |app| {
+            app.set_update_text(text.into());
+            app.set_update_ready(ready);
+            app.set_checking(false);
+        });
+    }
+
+    fn preview(&mut self, result: Result<Preview>) {
+        match result {
+            Ok(p) => {
+                let title = p.meta.name.clone();
+                let rows: Vec<_> = p
+                    .meta
+                    .files
+                    .iter()
+                    .map(|f| Choice {
+                        id: f.id as i32,
+                        name: f.name.as_str().into(),
+                        size: view::bytes(f.size).into(),
+                        checked: p.selected.binary_search(&f.id).is_ok(),
+                    })
+                    .collect();
+                self.pending = Some(p);
+                let _ = self.ui.upgrade_in_event_loop(move |app| {
+                    if app.get_modal() != 2 {
+                        return;
+                    }
+                    app.set_incoming(title.into());
+                    app.set_choices(view::model(rows));
+                    crate::selection(&app);
+                    app.set_folder(app.get_prefs().folder);
+                    app.set_modal(3);
+                });
+            }
+            Err(e) => {
+                let _ = self.ui.upgrade_in_event_loop(|app| {
+                    if app.get_modal() == 2 {
+                        app.set_modal(1)
+                    }
+                });
+                error(&self.ui, e);
+            }
+        }
+    }
+
+    async fn command(&mut self, cmd: Command) -> Result<()> {
+        let mut settings = self.engine.queue.settings().clone();
+        let mut save = false;
+        let mut close = false;
+        let mut recheck = false;
+        match cmd {
+            Command::Quit => unreachable!(),
+            Command::Queue(input) => {
+                close = matches!(input, Input::Forget(_));
+                self.engine.apply(input).await?;
+            }
+            Command::Select(key) => self.view.key = key,
+            Command::Tab(n) => self.view.tab = n,
+            Command::Filter(n) => self.view.filter = n,
+            Command::Limit(n) => {
+                settings.max_downloads = std::num::NonZeroU32::new(n as u32);
+                save = true;
+            }
+            Command::Card => {
+                settings.show_card = !settings.show_card;
+                save = true;
+            }
+            Command::Save(p) => {
+                settings = view::settings(p)?;
+                save = true;
+                close = true;
+            }
+            Command::Inspect(source) => {
+                self.pending = None;
+                self.previews = JoinSet::new();
+                self.previews.spawn(metainfo::inspect(
+                    self.engine.session.clone(),
+                    source,
+                    vec![],
+                ));
+            }
+            Command::Cancel => {
+                self.pending = None;
+                self.previews = JoinSet::new();
+            }
+            Command::Confirm(folder, files) => {
+                let preview = self.pending.as_ref().context("Снова откройте торрент")?;
+                self.engine.add(preview, &folder, files).await?;
+                self.view.key = preview.meta.key.clone();
+                self.view.filter = 0;
+                self.pending = None;
+                close = true;
+            }
+            Command::Auto => {
+                settings.check_updates = !settings.check_updates;
+                save = true;
+            }
+            Command::Channel(channel) => {
+                ensure!(self.downloads.is_empty(), "Уже идёт установка");
+                settings.update_channel = channel;
+                save = true;
+                recheck = true;
+            }
+            Command::Check => {
+                if self.downloads.is_empty() {
+                    self.check();
+                }
+            }
+            Command::Install => {
+                let update = self
+                    .update
+                    .clone()
+                    .context("Сначала проверьте обновления")?;
+                ensure!(self.downloads.is_empty(), "Загрузка уже запущена");
+                ensure!(
+                    !update.preview || settings.update_channel == UpdateChannel::PreRelease,
+                    "Канал изменён"
+                );
+                let ui = self.ui.clone();
+                let _ = ui.upgrade_in_event_loop(|app| {
+                    app.set_updating(true);
+                    app.set_update_progress(0.);
+                    app.set_update_text("Скачиваем и проверяем файл обновления…".into());
+                });
+                self.downloads.spawn(async move {
+                    update
+                        .download(|percent| {
+                            let _ = ui.upgrade_in_event_loop(move |app| {
+                                app.set_update_progress(percent as f32 / 100.)
+                            });
+                        })
+                        .await
+                });
+            }
+        }
+        if save {
+            self.engine.apply(Input::Configure(settings)).await?;
+        }
+        if recheck {
+            self.check();
+        }
+        if close {
+            let _ = self.ui.upgrade_in_event_loop(|app| {
+                app.set_magnet("".into());
+                app.set_modal(0);
+                app.set_error_message("".into());
+            });
+        }
+        Ok(())
+    }
+
+    async fn run(&mut self, mut rx: UnboundedReceiver<Command>) -> Exit {
+        self.engine.tick().await?;
+        if self.engine.queue.settings().check_updates {
+            self.check();
+        }
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let mut sample = false;
+            let result = tokio::select! {
+                cmd=rx.recv()=>match cmd {
+                    None|Some(Command::Quit)=>return Ok(None),
+                    Some(cmd)=>self.command(cmd).await
+                },
+                _=timer.tick()=>{sample=true; self.engine.tick().await},
+                Some(p)=self.previews.join_next(), if !self.previews.is_empty()=>{self.preview(p?);continue},
+                Some(c)=self.checks.join_next(), if !self.checks.is_empty()=>{self.checked(c?);continue},
+                Some(d)=self.downloads.join_next(), if !self.downloads.is_empty()=>match d? {
+                    Ok(file)=>{
+                        let _=self.ui.upgrade_in_event_loop(|app|{
+                            app.set_update_text("Сохраняем очередь и перезапускаем клиент…".into());
+                            let _=slint::quit_event_loop();
+                        });
+                        return Ok(Some(file))
+                    }
+                    Err(e)=>{
+                        let _=self.ui.upgrade_in_event_loop(|app|{
+                            app.set_updating(false);app.set_update_text("Обновление не установлено. Можно повторить попытку.".into());
+                        });
+                        Err(e)
+                    }
+                }
+            };
+            if let Err(e) = result {
+                error(&self.ui, e);
+            }
+            self.view.render(&self.engine, &self.ui, sample);
+        }
+    }
+}
+
+pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Command>) -> Exit {
+    let mut queue = Queue::open(profile.join("queue.sqlite"))?;
+    if queue.settings().default_directory.is_none() {
+        let folder = dirs::download_dir().unwrap_or_else(|| profile.join("Downloads"));
+        std::fs::create_dir_all(&folder)?;
+        let mut s = queue.settings().clone();
+        s.default_directory = Some(folder.to_string_lossy().into_owned());
+        queue.apply(stratumbit::engine::now(), Input::Configure(s))?;
+    }
+    let options = SessionOptions {
+        listen: Some(ListenerOptions::default()),
+        dht: Some(DhtSessionConfig {
+            persistence: None,
+            ..Default::default()
+        }),
+        client_name_and_version: Some(format!("StratumBiT {}", update::VERSION)),
+        ..Default::default()
+    };
+    let session = Session::new_with_opts(profile.clone(), options).await?;
+    let mut worker = Worker {
+        engine: Engine::new(queue, session.clone(), profile.join("torrents")),
+        ui,
+        view: View::default(),
+        pending: None,
+        previews: JoinSet::new(),
+        checks: JoinSet::new(),
+        update: None,
+        downloads: JoinSet::new(),
+    };
+    let result = worker.run(rx).await;
+    session.stop().await;
+    result
+}

@@ -1,0 +1,133 @@
+use super::*;
+use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+use slint::LogicalSize;
+
+fn capture(app: &App, name: &str) -> Result<()> {
+    slint::platform::update_timers_and_animations();
+    let buffer = app.window().take_snapshot()?;
+    assert!(buffer.width() >= 930 && buffer.height() >= 600);
+    if let Some(directory) = std::env::var_os("STRATUM_SCREENSHOTS") {
+        let path = std::path::Path::new(&directory).join(format!("{name}.png"));
+        let mut png = png::Encoder::new(
+            std::fs::File::create(path)?,
+            buffer.width(),
+            buffer.height(),
+        );
+        png.set_color(png::ColorType::Rgba);
+        png.set_depth(png::BitDepth::Eight);
+        png.write_header()?.write_image_data(buffer.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_views() -> Result<()> {
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        renderer_name: Some("software".into()),
+        mock_time: true,
+        threading: false,
+    })))
+    .unwrap();
+    let app = App::new()?;
+    app.on_graph(view::graph);
+    let mut prefs = view::prefs(&stratum_core::Settings::default());
+    prefs.folder = r"C:\Downloads".into();
+    prefs.card = true;
+    prefs.motion = false;
+    app.set_prefs(prefs.clone());
+    app.set_version(update::VERSION.into());
+    app.set_counts(view::model(vec![0; 6]));
+    app.set_space("186 ГБ".into());
+    app.set_down("0 Б/с".into());
+    app.set_up("0 Б/с".into());
+    app.set_summary("Активных загрузок   0 из 1".into());
+    app.show()?;
+    app.window().set_size(LogicalSize::new(1240., 762.));
+    capture(&app, "empty")?;
+    let data = [
+        (
+            "Ubuntu 24.04.2 LTS",
+            "5,9 ГБ",
+            68,
+            1,
+            "24,8 МБ/с",
+            "1,3 МБ/с",
+            "1 м 17 с",
+        ),
+        ("Sintel · 4K", "8,1 ГБ", 34, 2, "—", "—", "—"),
+        ("Fedora Workstation", "2,3 ГБ", 0, 2, "—", "—", "—"),
+        ("Iceland · OpenStreetMap", "1,2 ГБ", 12, 2, "—", "—", "—"),
+        ("Tears of Steel", "2,6 ГБ", 0, 2, "—", "—", "—"),
+        ("Blender 4.3", "345 МБ", 100, 3, "—", "2,1 МБ/с", "—"),
+        ("Debian 12.9 DVD", "3,7 ГБ", 100, 3, "—", "1,8 МБ/с", "—"),
+        ("LibreOffice 25.2", "362 МБ", 12, 4, "—", "—", "—"),
+    ];
+    let rows: Vec<_> = data
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, size, pct, state, down, up, eta))| Row {
+            key: i.to_string().into(),
+            name: name.into(),
+            size: size.into(),
+            progress: pct as f32 / 100.,
+            state,
+            status: ["", "Загрузка", "В очереди", "Раздача", "Остановлено"][state as usize].into(),
+            percent: format!("{pct}%").into(),
+            down: down.into(),
+            up: up.into(),
+            eta: eta.into(),
+            downloaded: "4,0 ГБ".into(),
+            path: prefs.folder.clone(),
+            note: "Папка загрузки   ·   C:\\Downloads".into(),
+            peers: "32".into(),
+            stop: true,
+            lower: true,
+            ..Default::default()
+        })
+        .collect();
+    app.set_current(rows[0].clone());
+    app.set_rows(view::model(rows));
+    app.set_history(view::model(
+        (0..60)
+            .map(|i| {
+                let x = i as f32;
+                Sample {
+                    down: (0.71 + 0.12 * (x * 0.52).sin() + 0.09 * (x * 1.83).cos())
+                        * (x / 10.).min(1.),
+                    up: 0.14 + 0.07 * (x * 0.51).cos(),
+                }
+            })
+            .collect(),
+    ));
+    app.set_pieces(view::model(
+        (0..320)
+            .map(|i| {
+                if i % 17 == 0 {
+                    0.5
+                } else if (i * 37) % 31 < 21 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
+    ));
+    app.set_counts(view::model(vec![8, 1, 4, 2, 1, 0]));
+    app.set_down("24,8 МБ/с".into());
+    app.set_up("5,2 МБ/с".into());
+    app.set_summary("Активных загрузок   1 из 1".into());
+    capture(&app, "light")?;
+    app.invoke_show_settings();
+    assert_eq!(app.get_draft().limit, 1);
+    capture(&app, "settings")?;
+    app.invoke_cancel();
+    prefs.theme = 2;
+    app.set_prefs(prefs);
+    app.window().set_size(LogicalSize::new(982., 650.));
+    capture(&app, "dark")?;
+    app.set_modal(5);
+    app.set_update_text("Новых сборок для этого канала нет.".into());
+    capture(&app, "updates")?;
+    app.hide()?;
+    Ok(())
+}

@@ -5802,6 +5802,7 @@ name = "stratumbit"
 version = "0.2.0-alpha.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "dirs",
  "fs2",
  "i-slint-backend-testing",

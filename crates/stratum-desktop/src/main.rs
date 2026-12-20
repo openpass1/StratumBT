@@ -1,0 +1,289 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod service;
+mod view;
+
+use anyhow::{Context, Result};
+use slint::{
+    ComponentHandle, Model,
+    winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::{
+            event::{ElementState, WindowEvent},
+            keyboard::{Key, NamedKey},
+        },
+    },
+};
+use stratum_core::{Direction, Input, UpdateChannel};
+use stratumbit::{metainfo::Source, update};
+
+use service::{Command, Sender};
+
+slint::include_modules!();
+
+fn selection(app: &App) {
+    let choices = app.get_choices();
+    app.set_selection(
+        format!(
+            "Выбрано файлов   {} из {}",
+            choices.iter().filter(|c| c.checked).count(),
+            choices.row_count()
+        )
+        .into(),
+    );
+}
+
+fn inspect(app: &App, tx: &Sender, source: Source) {
+    app.set_error_message("".into());
+    app.set_modal(2);
+    let _ = tx.send(Command::Inspect(source));
+}
+
+fn action(app: &App, tx: &Sender, name: &str) {
+    app.set_error_message("".into());
+    let key = app.get_current().key.to_string();
+    let cmd = match name {
+        "resume" => Command::Queue(Input::Resume(key)),
+        "stop" => Command::Queue(Input::Stop(key)),
+        "up" => Command::Queue(Input::Move(key, Direction::Up)),
+        "down" => Command::Queue(Input::Move(key, Direction::Down)),
+        "forget" => Command::Queue(Input::Forget(key)),
+        "card" => Command::Card,
+        "file" => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("BitTorrent", &["torrent"])
+                .pick_file()
+            {
+                inspect(app, tx, Source::File(path));
+            }
+            return;
+        }
+        "magnet" => return inspect(app, tx, Source::Magnet(app.get_magnet().trim().to_owned())),
+        "folder" => {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                let folder = path.to_string_lossy().as_ref().into();
+                if app.get_modal() == 4 {
+                    let mut p = app.get_draft();
+                    p.folder = folder;
+                    app.set_draft(p);
+                } else {
+                    app.set_folder(folder);
+                }
+            }
+            return;
+        }
+        "all" | "none" => {
+            let model = app.get_choices();
+            for (i, mut choice) in model.iter().enumerate() {
+                choice.checked = name == "all";
+                model.set_row_data(i, choice);
+            }
+            selection(app);
+            return;
+        }
+        "confirm" => Command::Confirm(
+            app.get_folder().as_str().into(),
+            app.get_choices()
+                .iter()
+                .filter(|f| f.checked)
+                .map(|f| f.id as u32)
+                .collect(),
+        ),
+        "cancel" => Command::Cancel,
+        "auto" => Command::Auto,
+        "stable" => Command::Channel(UpdateChannel::Stable),
+        "preview" => Command::Channel(UpdateChannel::PreRelease),
+        "check" => Command::Check,
+        "install" => Command::Install,
+        _ => return,
+    };
+    let _ = tx.send(cmd);
+}
+
+fn bind(app: &App, tx: Sender) {
+    app.on_graph(view::graph);
+    app.set_version(update::VERSION.into());
+    app.set_update_text("Нажмите «Проверить», чтобы найти новую версию.".into());
+    app.set_counts(view::model(vec![0; 6]));
+    let weak = app.as_weak();
+    app.on_toggle_file(move |idx, value| {
+        if let Some(app) = weak.upgrade() {
+            let model = app.get_choices();
+            if let Some(mut item) = model.row_data(idx as usize) {
+                item.checked = value;
+                model.set_row_data(idx as usize, item);
+                selection(&app);
+            }
+        }
+    });
+    let send = tx.clone();
+    app.on_set_limit(move |n| {
+        let _ = send.send(Command::Limit(n));
+    });
+    let send = tx.clone();
+    app.on_set_filter(move |n| {
+        let _ = send.send(Command::Filter(n));
+    });
+    let send = tx.clone();
+    app.on_set_tab(move |n| {
+        let _ = send.send(Command::Tab(n));
+    });
+    let send = tx.clone();
+    app.on_save(move |p| {
+        let _ = send.send(Command::Save(p));
+    });
+    let send = tx.clone();
+    app.on_select(move |key| {
+        let _ = send.send(Command::Select(key.to_string()));
+    });
+    let weak = app.as_weak();
+    let send = tx.clone();
+    app.on_action(move |name| {
+        if let Some(app) = weak.upgrade() {
+            action(&app, &send, &name);
+        }
+    });
+    let weak = app.as_weak();
+    let mut ctrl = false;
+    app.window().on_winit_window_event(move |_, event| {
+        let Some(app) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
+        match event {
+            WindowEvent::DroppedFile(path) if app.get_modal() == 0 => {
+                if path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("torrent"))
+                {
+                    inspect(&app, &tx, Source::File(path.clone()));
+                } else {
+                    app.set_error_message("Перетащите файл .torrent".into());
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => ctrl = m.state().control_key(),
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && !event.repeat =>
+            {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) if app.get_modal() != 0 => app.invoke_cancel(),
+                    Key::Character(c)
+                        if ctrl && app.get_modal() == 0 && c.eq_ignore_ascii_case("v") =>
+                    {
+                        if let Ok(url) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
+                            && url.trim().starts_with("magnet:?")
+                        {
+                            app.set_magnet(url.trim().into());
+                            app.set_modal(1);
+                        }
+                    }
+                    Key::Character(c)
+                        if ctrl && app.get_modal() == 0 && c.eq_ignore_ascii_case("o") =>
+                    {
+                        action(&app, &tx, "file")
+                    }
+                    _ => return EventResult::Propagate,
+                }
+                return EventResult::PreventDefault;
+            }
+            _ => (),
+        }
+        EventResult::Propagate
+    });
+}
+
+#[cfg(windows)]
+mod tray {
+    use super::*;
+    slint::slint! {
+        export component Tray inherits SystemTrayIcon {
+            icon: @image-url("../ui/icons/stratum.svg");
+            tooltip: "StratumBiT";
+            callback restore();
+            callback quit();
+            clicked => { root.restore(); }
+            Menu {
+                MenuItem { title: "Открыть StratumBiT"; activated => { root.restore(); } }
+                MenuItem { title: "Выход"; activated => { root.quit(); } }
+            }
+        }
+    }
+    pub fn setup(app: &App) -> Result<Tray> {
+        let tray = Tray::new()?;
+        let weak = app.as_weak();
+        tray.on_restore(move || {
+            if let Some(app) = weak.upgrade() {
+                let _ = app.show();
+                app.window().with_winit_window(|w| {
+                    w.set_minimized(false);
+                    w.focus_window();
+                });
+            }
+        });
+        tray.on_quit(|| {
+            let _ = slint::quit_event_loop();
+        });
+        let weak = app.as_weak();
+        app.window().on_close_requested(move || {
+            if weak
+                .upgrade()
+                .is_none_or(|app| !app.get_prefs().tray || app.get_updating())
+            {
+                let _ = slint::quit_event_loop();
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+        Ok(tray)
+    }
+}
+
+fn run() -> Result<()> {
+    let profile = dirs::data_local_dir()
+        .context("Нет папки профиля")?
+        .join("StratumBiT");
+    std::fs::create_dir_all(&profile)?;
+    let guard = std::fs::File::create(profile.join("session.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&guard)
+        .context("StratumBiT уже запущен. Проверьте значок в трее")?;
+    let app = App::new()?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    bind(&app, tx.clone());
+    #[cfg(windows)]
+    let _tray = tray::setup(&app)?;
+    app.show()?;
+    let ui = app.as_weak();
+    let worker = std::thread::spawn(move || {
+        let result = tokio::runtime::Runtime::new()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(service::start(profile, ui.clone(), rx)));
+        if result.is_err() {
+            let _ = ui.upgrade_in_event_loop(|_| {
+                let _ = slint::quit_event_loop();
+            });
+        }
+        result
+    });
+    let event_loop = slint::run_event_loop();
+    let _ = tx.send(Command::Quit);
+    let update = worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("Поток загрузок завершился с ошибкой"))??;
+    event_loop?;
+    drop(guard);
+    if let Some(path) = update {
+        update::install(path)?;
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        let _ = rfd::MessageDialog::new()
+            .set_title("StratumBiT")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(format!("{e:#}"))
+            .show();
+    }
+}
+
+#[cfg(test)]
+mod ui_tests;

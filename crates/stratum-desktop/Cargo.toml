@@ -5,12 +5,14 @@ edition.workspace = true
 publish.workspace = true
 description = "StratumBiT desktop client"
 
-[lints]
-workspace = true
+# Slint generates FFI glue with its own local lint allowances.
+[lints.rust]
+unsafe_code = "deny"
 
 [dependencies]
 stratum-core = { path = "../stratum-core" }
 anyhow = "1"
+arboard = {version = "3", default-features = false}
 dirs = "6"
 fs2 = "0.4"
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
