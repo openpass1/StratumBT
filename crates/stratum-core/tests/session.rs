@@ -300,3 +300,95 @@ fn restores_custom_limits_and_resets_idle_timer_for_new_attempts() {
         [Effect::Stop { .. }]
     ));
 }
+
+#[test]
+fn interrupted_downloads_hand_off_the_slot_and_restore_final_progress_and_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.sqlite");
+    let mut q = Queue::open(&path).unwrap();
+    for key in ["a", "b", "c"] {
+        q.apply(0, add(key)).unwrap();
+    }
+    let a = q.entries()[0].run_id().unwrap();
+    let failed = Interrupted {
+        downloaded: 31,
+        failure: Some("disk".into()),
+    };
+    let effects = q.apply(1, Report(a, failed.clone())).unwrap();
+    assert!(matches!(effects.as_slice(), [Effect::Start { torrent, .. }] if torrent.key == "b"));
+    let b = q.entries()[1].run_id().unwrap();
+    q.apply(2, Stop("b".into())).unwrap();
+    let stopped = Interrupted {
+        downloaded: 17,
+        failure: None,
+    };
+    let effects = q.apply(3, Report(b, stopped)).unwrap();
+    assert!(matches!(effects.as_slice(), [Effect::Start { torrent, .. }] if torrent.key == "c"));
+    drop(q);
+
+    let mut q = Queue::open(path).unwrap();
+    q.apply(4, Tick).unwrap();
+    assert!(q.apply(5, Report(a, failed)).unwrap().is_empty());
+    assert_eq!(q.entries()[2].status(), Status::Downloading);
+    assert_eq!(q.entries()[0].status(), Status::Failed("disk"));
+    assert_eq!(q.entries()[0].downloaded(), 31);
+    assert_eq!(q.entries()[1].status(), Status::Stopped);
+    assert_eq!(q.entries()[1].downloaded(), 17);
+    assert!(q.entries().iter().all(|e| !e.complete()));
+}
+
+#[test]
+fn failed_interruption_commit_rolls_back_the_counter_and_slot_handoff() {
+    for (failure, active, restored) in [
+        (None, Status::Stopping, Status::Stopped),
+        (Some("disk"), Status::Downloading, Status::Queued),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.sqlite");
+        let mut q = Queue::open(&path).unwrap();
+        for key in ["idle", "a", "b"] {
+            q.apply(0, add(key)).unwrap();
+        }
+        let idle = q.entries()[0].run_id().unwrap();
+        q.apply(120, Tick).unwrap();
+        q.apply(121, Report(idle, Stopped)).unwrap();
+        let a = q.entries()[1].run_id().unwrap();
+        q.apply(122, Report(a, Progress { downloaded: 7 })).unwrap();
+        drop(q);
+
+        // At 420 the retry moves to the tail. Fail that last write after the
+        // interrupted job's row so a separately committed checkpoint would leak.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_tail BEFORE UPDATE ON queue
+             WHEN OLD.position = 2 BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+        )
+        .unwrap();
+        drop(db);
+        let mut q = Queue::open(&path).unwrap();
+        q.apply(123, Tick).unwrap();
+        let a = q.entries()[1].run_id().unwrap();
+        if failure.is_none() {
+            q.apply(124, Stop("a".into())).unwrap();
+        }
+        let report = Interrupted {
+            downloaded: 23,
+            failure: failure.map(str::to_owned),
+        };
+        assert!(matches!(
+            q.apply(420, Report(a, report)),
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(q.entries()[1].run_id(), Some(a));
+        assert_eq!(q.entries()[1].status(), active);
+        assert_eq!(q.entries()[1].downloaded(), 7);
+        assert_eq!(q.entries()[2].status(), Status::Queued);
+        drop(q);
+
+        let q = Queue::open(path).unwrap();
+        assert_eq!(order(&q), ["idle", "a", "b"]);
+        assert_eq!(q.entries()[0].status(), Status::RetryAt(420));
+        assert_eq!(q.entries()[1].downloaded(), 7);
+        assert_eq!(q.entries()[1].status(), restored);
+    }
+}

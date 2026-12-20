@@ -1,4 +1,5 @@
 //! Loopback fixtures for inbound pacing, slot changes and reconnection.
+mod interrupted;
 mod progress_gap;
 mod slow;
 mod switching;

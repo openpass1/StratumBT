@@ -340,6 +340,12 @@ pub enum Report {
     Progress { downloaded: u64 },
     /// Selected files verified. The same run can now seed until stopped.
     Completed { downloaded: u64 },
+    /// Stopped (no failure) or failed after an active download. Commit the
+    /// verified selected-byte count and the terminal state together.
+    Interrupted {
+        downloaded: u64,
+        failure: Option<String>,
+    },
     /// A stop acknowledgement means that the worker has released its resources.
     Stopped,
     /// Terminal failure, including a failed start. No worker remains alive.

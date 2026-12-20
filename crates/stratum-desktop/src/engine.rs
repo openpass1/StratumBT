@@ -45,6 +45,22 @@ struct Active {
     handles: crate::handles::Handles,
 }
 
+#[derive(Default)]
+struct FinalState {
+    verified: Option<u64>,
+    failure: Option<String>,
+}
+
+fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
+    match verified {
+        Some(downloaded) => Report::Interrupted {
+            downloaded,
+            failure,
+        },
+        None => failure.map_or(Report::Stopped, Report::Failed),
+    }
+}
+
 pub struct Engine {
     pub queue: Queue,
     backend: Backend,
@@ -183,20 +199,51 @@ impl Engine {
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        // Stop network activity on every job before waiting for any final
-        // tracker acknowledgements. Each worker still owns its disk barrier.
-        for active in self.active.values() {
-            if let Running::Shardis(task) = &active.handle {
-                task.cancel();
-            }
+        // Notify every worker before waiting for any joins. Distinguish
+        // pre-existing failures from interruption caused by shutdown.
+        let mut runs = Vec::with_capacity(self.active.len());
+        for (&run, active) in &self.active {
+            let terminating = if let Running::Shardis(task) = &active.handle {
+                let failed = task.failure().is_some();
+                task.cancel() || failed
+            } else {
+                false
+            };
+            runs.push((run, terminating));
         }
-        // Preserve the saved queue intent across process restarts.
-        let runs: Vec<_> = self.active.keys().copied().collect();
-        for run in runs {
-            self.release(run).await?;
+        for (run, terminating) in runs {
+            let last = self.release(run).await?;
+            if terminating && last.failure.is_some() {
+                let report = terminal(last.verified, last.failure);
+                self.pending.push_back(Input::Report(run, report));
+            } else if let Some(downloaded) = last.verified
+                && let Some(entry) = self
+                    .queue
+                    .entries()
+                    .iter()
+                    .find(|e| e.run_id() == Some(run))
+                && entry.status() == Status::Downloading
+                && entry.repair_file().is_none()
+                && entry.downloaded() != downloaded
+            {
+                // A recheck may have found less than the saved byte count.
+                // The ordinary progress fast path accepts increases only.
+                let report = if downloaded < entry.downloaded() {
+                    Report::VerifiedIncomplete { downloaded }
+                } else {
+                    Report::Progress { downloaded }
+                };
+                self.pending.push_back(Input::Report(run, report));
+            }
         }
         if let Backend::Rqbit(s) = &self.backend {
             s.stop().await;
+        }
+        // All files are closed. Retry uncommitted reports in order, but
+        // never execute new start effects on exit. Run IDs are transient.
+        while let Some(input) = self.pending.front() {
+            self.queue.apply(now(), input.clone())?;
+            self.pending.pop_front();
         }
         Ok(())
     }
@@ -360,12 +407,27 @@ impl Engine {
         })
     }
 
-    async fn release(&mut self, run: RunId) -> Result<()> {
-        if let Some(active) = self.active.get(&run) {
-            active.handle.stop().await?;
-            active.handles.close();
-            self.active.remove(&run);
-        }
+    async fn release(&mut self, run: RunId) -> Result<FinalState> {
+        let Some(active) = self.active.get(&run) else {
+            return Ok(FinalState::default());
+        };
+        active.handle.stop().await?;
+        active.handles.close();
+        let last = match &active.handle {
+            Running::Shardis(task) => FinalState {
+                verified: task.last_verified(),
+                failure: task.failure(),
+            },
+            _ => FinalState::default(),
+        };
+        self.active.remove(&run);
+        Ok(last)
+    }
+
+    async fn end_run(&mut self, run: RunId, failure: Option<String>) -> Result<()> {
+        let last = self.release(run).await?;
+        self.pending
+            .push_back(Input::Report(run, terminal(last.verified, failure)));
         Ok(())
     }
 
@@ -457,10 +519,7 @@ impl Engine {
                         }
                     }
                 }
-                Effect::Stop { run } => {
-                    self.release(run).await?;
-                    self.pending.push_back(Input::Report(run, Report::Stopped));
-                }
+                Effect::Stop { run } => self.end_run(run, None).await?,
             }
         }
         self.sync_limits()
@@ -498,9 +557,7 @@ impl Engine {
             let stats = match stats {
                 Ok(stats) => active.latest.insert(stats),
                 Err(err) => {
-                    self.release(run).await?;
-                    self.pending
-                        .push_back(Input::Report(run, Report::Failed(format!("{err:#}"))));
+                    self.end_run(run, Some(format!("{err:#}"))).await?;
                     self.drain().await?;
                     continue;
                 }
@@ -551,10 +608,11 @@ impl Engine {
                 Phase::Live if !entry.complete() => Report::Progress { downloaded },
                 Phase::Live => continue,
             };
-            if matches!(report, Report::Failed(_) | Report::Stopped) {
-                self.release(run).await?;
+            match report {
+                Report::Stopped => self.end_run(run, None).await?,
+                Report::Failed(error) => self.end_run(run, Some(error)).await?,
+                other => self.pending.push_back(Input::Report(run, other)),
             }
-            self.pending.push_back(Input::Report(run, report));
             self.drain().await?;
         }
         self.apply(Input::Tick).await

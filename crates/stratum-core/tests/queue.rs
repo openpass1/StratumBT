@@ -463,3 +463,86 @@ fn progress_resets_rate_wait_and_a_bad_counter_cannot_buy_future_time() {
     q.discount_rate_wait(1, a, Duration::MAX);
     assert_eq!(q.apply(121, Tick).unwrap(), [Effect::Stop { run: a }]);
 }
+
+fn interrupted(run: RunId, downloaded: u64, failure: Option<&str>) -> stratum_core::Input {
+    Report(
+        run,
+        Interrupted {
+            downloaded,
+            failure: failure.map(str::to_owned),
+        },
+    )
+}
+
+#[test]
+fn interrupted_stop_requires_the_current_run_and_respects_a_racing_resume() {
+    let mut q = queue(&["a"]);
+    let old = run(&q, "a");
+    assert!(q.apply(1, interrupted(old, 99, None)).unwrap().is_empty());
+    assert_eq!(entry(&q, "a").downloaded(), 0);
+    assert_eq!(run(&q, "a"), old);
+
+    q.apply(2, Stop("a".into())).unwrap();
+    q.apply(3, Resume("a".into())).unwrap();
+    let effects = q.apply(4, interrupted(old, 12, None)).unwrap();
+    assert_eq!(started(&effects), ["a"]);
+    let current = run(&q, "a");
+    assert_ne!(current, old);
+    q.apply(5, Stop("a".into())).unwrap();
+    for failure in [None, Some("stale")] {
+        let effects = q.apply(6, interrupted(old, 99, failure)).unwrap();
+        assert!(effects.is_empty());
+    }
+    assert_eq!(run(&q, "a"), current);
+    assert_eq!(entry(&q, "a").downloaded(), 12);
+    // The new attempt may have verified fewer bytes than the old one.
+    q.apply(7, interrupted(current, 3, Some("late"))).unwrap();
+    assert_eq!(entry(&q, "a").status(), Status::Stopped);
+    assert_eq!(entry(&q, "a").downloaded(), 3);
+}
+
+#[test]
+fn interrupted_failure_during_rotation_preserves_retry_and_releases_the_slot() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.apply(120, Tick).unwrap();
+    let effects = q.apply(121, interrupted(a, 17, Some("late"))).unwrap();
+    assert_eq!(started(&effects), ["b"]);
+    assert_eq!(entry(&q, "a").status(), Status::RetryAt(420));
+    assert_eq!(entry(&q, "a").downloaded(), 17);
+}
+
+#[test]
+fn interruptions_preserve_selection_bytes_on_completion_seed_and_single_file_repair() {
+    let mut q = queue(&["a"]);
+    let a = run(&q, "a");
+    q.apply(1, Stop("a".into())).unwrap();
+    q.apply(2, Report(a, Completed { downloaded: 80 })).unwrap();
+    q.apply(3, interrupted(a, 99, None)).unwrap();
+    assert!(entry(&q, "a").complete());
+    assert_eq!(entry(&q, "a").downloaded(), 80);
+
+    q.apply(4, Resume("a".into())).unwrap();
+    let seed = run(&q, "a");
+    q.apply(5, Report(seed, VerifiedIncomplete { downloaded: 20 }))
+        .unwrap();
+    q.apply(6, interrupted(seed, 99, None)).unwrap();
+    assert_eq!(entry(&q, "a").downloaded(), 20);
+    assert_eq!(entry(&q, "a").status(), Status::Downloading);
+
+    q.apply(7, Report(run(&q, "a"), Failed("disk".into())))
+        .unwrap();
+    q.apply(
+        8,
+        Repair {
+            key: "a".into(),
+            file: Some(2),
+        },
+    )
+    .unwrap();
+    q.apply(9, interrupted(run(&q, "a"), 99, Some("repair")))
+        .unwrap();
+    assert_eq!(entry(&q, "a").status(), Status::Failed("repair"));
+    assert_eq!(entry(&q, "a").repair_file(), Some(2));
+    assert_eq!(entry(&q, "a").downloaded(), 0);
+}

@@ -202,6 +202,14 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub(super) fn failure(&self) -> Option<String> {
+        self.state.failure()
+    }
+
+    pub(super) fn last_verified(&self) -> Option<u64> {
+        self.state.last_verified()
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         // A terminated worker has already published its specific error.
         let finished = self
@@ -241,9 +249,12 @@ impl Task {
         }
         Ok(())
     }
-    pub(super) fn cancel(&self) {
-        self.state.stop.store(true, Ordering::Release);
+    // A disk failure sets stop before joining the discovery and upload
+    // workers. Its error may only be available once the join completes.
+    pub(super) fn cancel(&self) -> bool {
+        let already_stopping = self.state.stop.swap(true, Ordering::AcqRel);
         let _ = self.tx.send(());
+        already_stopping
     }
     pub async fn stop(&self) -> Result<()> {
         self.cancel();

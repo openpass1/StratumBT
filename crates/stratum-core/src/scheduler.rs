@@ -178,6 +178,27 @@ impl State {
                     return Ok(vec![]); // Old run or duplicate acknowledgement.
                 };
                 let run = entry.run.as_mut().expect("matched an existing run");
+                // A final checkpoint is valid only for a real termination.
+                // A file repair has a different selection, and a seed's
+                // counter was already committed by the completion report.
+                let report = if let Report::Interrupted {
+                    downloaded,
+                    failure,
+                } = report
+                {
+                    if !run.stopping && failure.is_none() {
+                        return Ok(vec![]);
+                    }
+                    if run.transfer == Transfer::Download
+                        && !entry.job.complete
+                        && entry.job.repair_file.is_none()
+                    {
+                        entry.job.downloaded = downloaded;
+                    }
+                    failure.map_or(Report::Stopped, Report::Failed)
+                } else {
+                    report
+                };
                 match report {
                     Report::Checking if !run.stopping => run.idle_since = Duration::from_secs(now),
                     Report::VerifiedIncomplete { downloaded } if !run.stopping => {

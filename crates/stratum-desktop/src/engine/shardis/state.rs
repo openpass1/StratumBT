@@ -327,6 +327,22 @@ impl State {
         // cause when the cancelled download subsequently reports Interrupted.
         self.latest.lock().unwrap().error.get_or_insert(message);
     }
+    pub(super) fn failure(&self) -> Option<String> {
+        self.latest.lock().unwrap().error.clone()
+    }
+
+    // A failure suppresses normal snapshots. After join we can still read
+    // the last verified count, including a final piece waiting for the UI
+    // to authorize seeding. A partial initial scan is not authoritative.
+    pub(super) fn last_verified(&self) -> Option<u64> {
+        let last = self.latest.lock().unwrap();
+        match last.stats.phase {
+            Phase::Ready => Some(last.stats.progress_bytes),
+            Phase::Live if !last.stats.finished => Some(last.stats.progress_bytes),
+            _ => None,
+        }
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         let mut last = self.latest.lock().unwrap();
         if let Some(e) = &last.error {
