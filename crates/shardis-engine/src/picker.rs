@@ -286,6 +286,10 @@ impl Picker {
         Some((winner, f.other))
     }
 
+    pub(crate) fn has_requests(&self) -> bool {
+        self.outstanding > 0
+    }
+
     pub fn in_flight(&self, peer: usize) -> usize {
         self.peers.get(&peer).map_or(0, |p| p.flights.len())
     }

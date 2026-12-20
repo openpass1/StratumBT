@@ -5,6 +5,8 @@ mod concurrent;
 mod discovery;
 mod disk;
 #[cfg(test)]
+mod inbound;
+#[cfg(test)]
 mod live_upload;
 #[cfg(test)]
 mod reconnect;

@@ -24,7 +24,7 @@ use crate::{
 pub(super) const BLOCK: usize = 16_384;
 pub(super) const TAIL: usize = 37;
 
-async fn handshake(peer: &mut TcpStream, hash: [u8; 20], id: u8) -> Result<()> {
+pub(super) async fn handshake(peer: &mut TcpStream, hash: [u8; 20], id: u8) -> Result<()> {
     let mut hello = [0; 68];
     hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
     hello[28..48].copy_from_slice(&hash);
@@ -37,7 +37,7 @@ async fn handshake(peer: &mut TcpStream, hash: [u8; 20], id: u8) -> Result<()> {
     Ok(())
 }
 
-async fn frame(peer: &mut TcpStream) -> Result<Vec<u8>> {
+pub(super) async fn frame(peer: &mut TcpStream) -> Result<Vec<u8>> {
     let len = peer.read_u32().await? as usize;
     ensure!((1..=BLOCK + 9).contains(&len));
     let mut message = vec![0; len];
@@ -45,7 +45,7 @@ async fn frame(peer: &mut TcpStream) -> Result<Vec<u8>> {
     Ok(message)
 }
 
-fn request(index: u32, length: usize) -> [u8; 13] {
+pub(super) fn request(index: u32, length: usize) -> [u8; 13] {
     let mut message = [0; 13];
     message[0] = 6;
     message[1..5].copy_from_slice(&index.to_be_bytes());

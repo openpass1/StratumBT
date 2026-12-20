@@ -89,6 +89,7 @@ impl UploadQueue {
 #[derive(Default)]
 pub(super) struct Limits {
     down: Mutex<Budget>,
+    turns: network::RequestQueue,
     up: Mutex<UploadQueue>,
 }
 impl Limits {
@@ -507,6 +508,14 @@ impl Monitor for State {
     }
     fn can_request(&self) -> bool {
         self.limits.down.lock().unwrap().wait().is_zero()
+    }
+    fn request_schedule(&self) -> Option<(&network::RequestQueue, Instant)> {
+        let budget = self.limits.down.lock().unwrap();
+        budget.rate?;
+        Some((
+            &self.limits.turns,
+            budget.deadline.unwrap_or_else(Instant::now),
+        ))
     }
     fn try_reserve_request(&self, bytes: u32) -> bool {
         // A different torrent can consume the slot while this coordinator

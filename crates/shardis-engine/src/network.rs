@@ -2,6 +2,9 @@
 //! The default is still a self-contained lab. Public mode never falls back
 //! to local addresses, including in the presence of DNS rebinding.
 pub(crate) mod cancel;
+mod pacing;
+pub use pacing::RequestQueue;
+pub(crate) use pacing::Turn;
 use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
@@ -218,6 +221,12 @@ pub trait Monitor: Send + Sync {
         true
     }
     fn requested(&self, _bytes: u32) {}
+    /// Optionally share a FIFO queue and report the earliest permitted time.
+    /// Use one stable queue per budget. Return None without a rate limit.
+    fn request_schedule(&self) -> Option<(&RequestQueue, Instant)> {
+        None
+    }
+
     /// Reserve the exact block length immediately before enqueueing a request.
     /// Return false without waiting or charging to defer scheduling.
     /// The default preserves the two legacy callbacks. Their separate check

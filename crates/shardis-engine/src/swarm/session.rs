@@ -286,6 +286,10 @@ impl<'a> Session<'a> {
     ) -> io::Result<Outcome> {
         let start = Instant::now();
         let mut published = start;
+        // Scoped to this group. Errors, completion and reconnect all drop
+        // the pending turn before tearing down its network workers.
+        let mut turn = network::Turn::default();
+        let mut timer_only = false;
         let request_ms = clock
             .options
             .request_timeout
@@ -301,6 +305,7 @@ impl<'a> Session<'a> {
             if let Some((cutoff, 0)) = expiry {
                 expiry = None;
                 for id in self.picker.expired(cutoff) {
+                    timer_only = false;
                     self.disconnect(
                         id,
                         io::Error::new(ErrorKind::TimedOut, "peer request timed out"),
@@ -330,22 +335,34 @@ impl<'a> Session<'a> {
                     .network
                     .monitor
                     .as_ref()
-                    .is_some_and(|m| m.can_request());
+                    .is_some_and(|m| m.request_schedule().is_some() || m.can_request());
             if (!active || stalled) && pending == 0 {
                 return Ok(Outcome::Exhausted(self.last_error.take().unwrap_or_else(
                     || io::Error::new(ErrorKind::UnexpectedEof, "no peers left for missing pieces"),
                 )));
             }
             let can_read = active && pending < disk::CAPACITY;
-            if can_read {
-                let elapsed = start.elapsed().as_millis() as u64;
-                // Give other local handshakes a brief chance to publish their
-                // maps without waiting indefinitely for a silent endpoint.
-                if elapsed >= 20 || self.peers.iter().all(|p| p.closed || p.unchoked) {
-                    self.assign(elapsed, request_ms);
-                }
+            let elapsed = start.elapsed().as_millis() as u64;
+            // Give other local handshakes a brief chance to publish their maps.
+            if !can_read || (elapsed < 20 && self.peers.iter().any(|p| !p.closed && !p.unchoked)) {
+                turn = network::Turn::default();
+            } else if !timer_only
+                || self
+                    .network
+                    .monitor
+                    .as_ref()
+                    .is_none_or(|m| turn.retry_on_tick(m.as_ref()))
+            {
+                self.assign(elapsed, request_ms, &mut turn);
             }
+
+            // The global limit must not hide a stalled peer. Deduct only
+            // time spent waiting for our own turn with no outstanding work.
+            let waiting_since =
+                (turn.waiting() && pending == 0 && !self.picker.has_requests()).then(Instant::now);
+            timer_only = false;
             tokio::select! {
+                _ = turn.ready(), if turn.waiting() => {}
                 report = disk.next(), if pending > 0 => self.completed(report?, disk)?,
                 event = events.recv(), if can_read => {
                     let (id, event) = event.ok_or_else(|| io::Error::new(
@@ -373,10 +390,16 @@ impl<'a> Session<'a> {
                     }
                 }
                 _ = timer.tick() => {
+                    timer_only = true;
                     if can_read && expiry.is_none() {
                         expiry = Some((start.elapsed().as_millis() as u64, events.len()));
                     }
                 }
+            }
+            if let Some(before) = waiting_since
+                && self.last_block <= before
+            {
+                self.last_block += before.elapsed();
             }
         }
         Ok(Outcome::Complete)
@@ -384,20 +407,15 @@ impl<'a> Session<'a> {
 
     // One reservation per peer per pass. Both the total number of requests
     // and each connection's window are bounded.
-    fn assign(&mut self, now: u64, timeout: u64) {
+    fn assign(&mut self, now: u64, timeout: u64, turn: &mut network::Turn) {
         let n = self.peers.len();
         let in_flight = (0..n).map(|id| self.picker.in_flight(id)).sum::<usize>();
         let mut budget = MAX_REQUESTS.saturating_sub(in_flight);
         for _ in 0..WINDOW {
             let before = budget;
             for _ in 0..n {
-                if budget == 0
-                    || self
-                        .network
-                        .monitor
-                        .as_ref()
-                        .is_some_and(|m| !m.can_request())
-                {
+                if budget == 0 {
+                    *turn = network::Turn::default();
                     return;
                 }
                 let id = self.cursor;
@@ -418,20 +436,22 @@ impl<'a> Session<'a> {
                     .network
                     .monitor
                     .as_ref()
-                    .is_some_and(|m| !m.try_reserve_request(block.len))
+                    .is_some_and(|m| !turn.reserve(m.as_ref(), block.len))
                 {
-                    // Another torrent may have claimed the shared budget
-                    // since can_request(). Leave no unsent flight to expire.
+                    // Keep our turn, but never leave an unsent flight to expire.
                     self.picker.withdraw(id, block);
+                    self.cursor = id; // no request was issued for this peer
                     return;
                 }
                 slot.send(Command::Request(block));
                 budget -= 1;
             }
             if budget == before {
-                return;
+                break;
             }
         }
+        // Choked, no useful pieces, or every window full.
+        *turn = network::Turn::default();
     }
 
     fn disconnect(&mut self, id: usize, reason: io::Error) {
@@ -562,3 +582,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "session/turn_tests.rs"]
+mod turn_tests;
