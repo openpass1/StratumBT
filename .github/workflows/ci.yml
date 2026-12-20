@@ -44,6 +44,9 @@ jobs:
       - name: Recheck one and five downloads with shared pacing and restart
         run: |
           cargo +stable test --locked -p shardis --lib engine::shardis::concurrent:: -- --nocapture
+      - name: Exercise five TCP seeds and 40 competing upload workers
+        run: |
+          cargo +stable test --locked -p shardis --lib -- --include-ignored --nocapture five_sustained_uploads forty_backlogged_senders
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo

@@ -10,6 +10,8 @@ mod live_upload;
 mod reconnect;
 mod seed;
 mod state;
+#[cfg(test)]
+mod sustained;
 
 use std::{
     io,

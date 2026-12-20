@@ -1,16 +1,19 @@
 //! Volatile transfer data. Only the scheduler commits verified progress.
+#[cfg(test)]
+mod fair_tests;
+
 use anyhow::{Result, bail};
 use shardis_engine::{
     network::{self, Monitor, Scope},
     wire::Progress,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::SocketAddr,
     num::NonZeroU32,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -57,28 +60,59 @@ impl Budget {
     }
 }
 
+// Upload workers can sleep. Queue one pending block per worker, so a fast
+// sender cannot overtake an older request on the next budget interval.
+// The waiter at the front is the only one that needs a deadline wakeup.
+#[derive(Default)]
+struct UploadQueue {
+    budget: Budget,
+    waiters: VecDeque<Arc<Condvar>>,
+}
+
+impl UploadQueue {
+    fn wake_front(&self) {
+        if let Some(next) = self.waiters.front() {
+            next.notify_one();
+        }
+    }
+
+    fn withdraw(&mut self, waiter: &Arc<Condvar>) {
+        if let Some(i) = self.waiters.iter().position(|w| Arc::ptr_eq(w, waiter)) {
+            self.waiters.remove(i);
+            if i == 0 {
+                self.wake_front();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Limits {
     down: Mutex<Budget>,
-    up: Mutex<Budget>,
+    up: Mutex<UploadQueue>,
 }
 impl Limits {
     pub fn set(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
         self.down.lock().unwrap().set(down);
-        self.up.lock().unwrap().set(up);
+        let mut uploads = self.up.lock().unwrap();
+        if uploads.budget.rate != up {
+            uploads.budget.set(up);
+            uploads.wake_front();
+        }
     }
 }
 
 #[cfg(test)]
 impl Limits {
     pub(super) fn record_reservations(&self) {
-        for bucket in [&self.down, &self.up] {
-            bucket.lock().unwrap().trace = Some(Vec::new());
-        }
+        self.down.lock().unwrap().trace = Some(Vec::new());
+        self.up.lock().unwrap().budget.trace = Some(Vec::new());
     }
 
     pub(super) fn take_reservations(&self) -> [Vec<(Instant, u32)>; 2] {
-        [&self.down, &self.up].map(|bucket| bucket.lock().unwrap().trace.take().unwrap())
+        let down = self.down.lock().unwrap().trace.take().unwrap();
+        let up = self.up.lock().unwrap().budget.trace.take().unwrap();
+        [down, up]
     }
 }
 
@@ -294,8 +328,9 @@ impl State {
     pub fn await_seed_permission(&self) {
         // Serialize the transition with the last budget reservation. Blocks
         // reserved before this boundary may already be in flight.
-        let _budget = self.limits.up.lock().unwrap();
+        let uploads = self.limits.up.lock().unwrap();
         self.awaiting_seed.store(true, Ordering::Release);
+        uploads.wake_front();
     }
     pub fn resume(&self) {
         let mut last = self.latest.lock().unwrap();
@@ -354,24 +389,49 @@ impl State {
         self.latest.lock().unwrap().uploads.remove(&addr);
     }
     pub fn reserve(&self, bytes: u32) -> io::Result<()> {
+        // Cancellation also comes from the disk owner through the stop flag.
+        // Bound reaction time even when no other sender wakes us.
+        const POLL: Duration = Duration::from_millis(20);
+        let mut up = self.limits.up.lock().unwrap();
+        let mut waiting = None;
         loop {
-            let wait = {
-                let mut up = self.limits.up.lock().unwrap();
-                if self.stopped() {
+            let stopped = self.stopped();
+            if stopped || self.awaiting_seed.load(Ordering::Acquire) {
+                if let Some(w) = waiting.take() {
+                    up.withdraw(&w);
+                }
+                if stopped {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                if self.awaiting_seed.load(Ordering::Acquire) {
-                    Duration::from_millis(20)
-                } else {
-                    let wait = up.wait();
-                    if wait.is_zero() {
-                        up.charge(bytes);
-                        return Ok(());
-                    }
-                    wait
-                }
+                // The scheduler has not authorized seeding yet. Rejoin at
+                // the back if resumed, without holding up unrelated jobs.
+                drop(up);
+                thread::sleep(POLL);
+                up = self.limits.up.lock().unwrap();
+                continue;
+            }
+
+            let turn = match (&waiting, up.waiters.front()) {
+                (Some(me), Some(first)) => Arc::ptr_eq(me, first),
+                (None, None) => true,
+                _ => false,
             };
-            thread::sleep(wait.min(Duration::from_millis(20)));
+            let delay = if turn { up.budget.wait() } else { POLL };
+            if delay.is_zero() {
+                up.budget.charge(bytes);
+                if waiting.is_some() {
+                    up.waiters.pop_front();
+                    up.wake_front();
+                }
+                return Ok(());
+            }
+
+            let wake = waiting.get_or_insert_with(|| {
+                let wake = Arc::new(Condvar::new());
+                up.waiters.push_back(wake.clone());
+                wake
+            });
+            (up, _) = wake.wait_timeout(up, delay.min(POLL)).unwrap();
         }
     }
     pub fn sent(&self, addr: SocketAddr, bytes: u32) {
@@ -493,7 +553,7 @@ fn jobs_share_limits_and_changes_clear_only_the_changed_budget() {
     b.sent(addr, 16384);
     assert_eq!(b.connected()[0].uploaded, 16384);
     assert_eq!(b.snapshot().unwrap().uploaded_bytes, 16384);
-    assert!(!a.limits.up.lock().unwrap().wait().is_zero());
+    assert!(!a.limits.up.lock().unwrap().budget.wait().is_zero());
     a.stop.store(true, Ordering::Release);
     assert!(!a.try_reserve_request(32));
     assert_eq!(
