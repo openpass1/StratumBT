@@ -3,7 +3,7 @@ use std::{num::NonZeroU32, process::Command};
 use rusqlite::Connection;
 use stratum_core::{
     Direction, Effect, Error, Input::*, Queue, Report::*, Settings, Status, Theme, Torrent,
-    Transfer,
+    Transfer, UpdateChannel,
 };
 
 fn add(key: &str) -> stratum_core::Input {
@@ -27,6 +27,8 @@ fn restores_five_tasks_with_priority_selection_stops_preferences_and_fresh_runs(
         download_kib_per_sec: NonZeroU32::new(2048),
         upload_kib_per_sec: NonZeroU32::new(120),
         theme: Theme::Dark,
+        update_channel: UpdateChannel::PreRelease,
+        check_updates: false,
         animations: false,
         piece_map: false,
         ..Settings::default()

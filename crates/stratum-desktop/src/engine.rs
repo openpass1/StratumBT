@@ -220,6 +220,13 @@ impl Engine {
                 State::Paused if entry.complete() && !stats.finished => {
                     Report::VerifiedIncomplete { downloaded }
                 }
+                State::Paused
+                    if stats.finished
+                        && !entry.complete()
+                        && !self.queue.settings().seed_after_completion =>
+                {
+                    Report::Completed { downloaded }
+                }
                 State::Paused => match self.session.unpause(handle).await {
                     Err(e) => Report::Failed(format!("{e:#}")),
                     Ok(()) if !stats.finished => Report::VerifiedIncomplete { downloaded },
@@ -340,7 +347,23 @@ mod tests {
         restored.tick().await?;
         assert_eq!(restored.queue.entries()[0].status(), Status::Stopped);
         assert_eq!(restored.queue.entries()[0].torrent().files, vec![id]);
+        // The persisted counter still says "complete". A changed file must
+        // get a new download slot, then return to seeding after repair.
+        fs::write(&dest, [])?;
+        restored.peers.insert(key.clone(), vec![peer]);
         restored.apply(Input::Resume(key.clone())).await?;
+        let mut redownloaded = false;
+        loop {
+            restored.tick().await?;
+            match restored.queue.entries()[0].status() {
+                Status::Failed(e) => anyhow::bail!("repair failed: {e}"),
+                Status::Downloading => redownloaded = true,
+                Status::Seeding if redownloaded => break,
+                _ => (),
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert_eq!(fs::read(&dest)?, data);
         restored.apply(Input::Stop(key.clone())).await?;
         restored.apply(Input::Forget(key)).await?;
         assert!(restored.add(&preview, &target, vec![id]).await.is_err());

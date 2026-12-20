@@ -195,6 +195,7 @@ fn bind(app: &App, tx: Sender) {
 mod tray {
     use super::*;
     slint::slint! {
+        #[edition = "1.19"]
         export component Tray inherits SystemTrayIcon {
             icon: @image-url("../ui/icons/stratum.svg");
             tooltip: "StratumBiT";

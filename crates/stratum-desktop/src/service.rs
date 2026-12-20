@@ -20,7 +20,7 @@ use crate::{
 };
 
 pub type Sender = UnboundedSender<Command>;
-pub type Exit = Result<Option<tempfile::TempPath>>;
+pub type Exit = Result<Option<update::Package>>;
 
 pub enum Command {
     Queue(Input),
@@ -48,7 +48,7 @@ struct Worker {
     previews: JoinSet<Result<Preview>>,
     checks: JoinSet<Result<Option<Update>>>,
     update: Option<Update>,
-    downloads: JoinSet<Result<tempfile::TempPath>>,
+    downloads: JoinSet<Result<update::Package>>,
 }
 
 fn error(ui: &Weak<App>, err: anyhow::Error) {
@@ -155,7 +155,10 @@ impl Worker {
                 save = true;
             }
             Command::Save(p) => {
-                settings = view::settings(p)?;
+                let mut draft = view::settings(p)?;
+                draft.update_channel = settings.update_channel;
+                draft.check_updates = settings.check_updates;
+                settings = draft;
                 save = true;
                 close = true;
             }
@@ -280,14 +283,7 @@ impl Worker {
 }
 
 pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Command>) -> Exit {
-    let mut queue = Queue::open(profile.join("queue.sqlite"))?;
-    if queue.settings().default_directory.is_none() {
-        let folder = dirs::download_dir().unwrap_or_else(|| profile.join("Downloads"));
-        std::fs::create_dir_all(&folder)?;
-        let mut s = queue.settings().clone();
-        s.default_directory = Some(folder.to_string_lossy().into_owned());
-        queue.apply(stratumbit::engine::now(), Input::Configure(s))?;
-    }
+    let queue = Queue::open(profile.join("queue.sqlite"))?;
     let options = SessionOptions {
         listen: Some(ListenerOptions::default()),
         dht: Some(DhtSessionConfig {
@@ -298,8 +294,16 @@ pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Comman
         ..Default::default()
     };
     let session = Session::new_with_opts(profile.clone(), options).await?;
+    let mut engine = Engine::new(queue, session.clone(), profile.join("torrents"));
+    if engine.queue.settings().default_directory.is_none() {
+        let folder = dirs::download_dir().unwrap_or_else(|| profile.join("Downloads"));
+        std::fs::create_dir_all(&folder)?;
+        let mut s = engine.queue.settings().clone();
+        s.default_directory = Some(folder.to_string_lossy().into_owned());
+        engine.apply(Input::Configure(s)).await?;
+    }
     let mut worker = Worker {
-        engine: Engine::new(queue, session.clone(), profile.join("torrents")),
+        engine,
         ui,
         view: View::default(),
         pending: None,

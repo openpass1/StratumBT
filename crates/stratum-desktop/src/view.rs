@@ -258,7 +258,7 @@ impl View {
                     status,
                     Status::Downloading | Status::Queued | Status::RetryAt(_) | Status::Seeding
                 ),
-                forget: entry.run_id().is_none(),
+                forget: matches!(status, Status::Stopped | Status::Failed(_)),
                 raise: movable && first != Some(&t.key),
                 lower: movable && last != Some(&t.key),
             });

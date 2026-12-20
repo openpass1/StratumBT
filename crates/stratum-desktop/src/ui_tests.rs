@@ -20,6 +20,20 @@ fn capture(app: &App, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn click(app: &App, x: f32, y: f32) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let position = slint::LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed { position, button },
+        WindowEvent::PointerReleased { position, button },
+    ] {
+        app.window().dispatch_event(event);
+    }
+    slint::platform::update_timers_and_animations();
+}
+
 #[test]
 fn desktop_views() -> Result<()> {
     slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
@@ -29,7 +43,8 @@ fn desktop_views() -> Result<()> {
     })))
     .unwrap();
     let app = App::new()?;
-    app.on_graph(view::graph);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    bind(&app, tx);
     let mut prefs = view::prefs(&stratum_core::Settings::default());
     prefs.folder = r"C:\Downloads".into();
     prefs.card = true;
@@ -44,6 +59,10 @@ fn desktop_views() -> Result<()> {
     app.show()?;
     app.window().set_size(LogicalSize::new(1240., 762.));
     capture(&app, "empty")?;
+    click(&app, 245., 40.);
+    assert_eq!(app.get_modal(), 1);
+    capture(&app, "add")?;
+    app.invoke_cancel();
     let data = [
         (
             "Ubuntu 24.04.2 LTS",
@@ -117,7 +136,10 @@ fn desktop_views() -> Result<()> {
     app.set_up("5,2 МБ/с".into());
     app.set_summary("Активных загрузок   1 из 1".into());
     capture(&app, "light")?;
-    app.invoke_show_settings();
+    click(&app, 419., 42.);
+    assert!(matches!(rx.try_recv(),Ok(Command::Queue(Input::Stop(key))) if key=="0"));
+    click(&app, 1180., 38.);
+    assert_eq!(app.get_modal(), 4);
     assert_eq!(app.get_draft().limit, 1);
     capture(&app, "settings")?;
     app.invoke_cancel();
@@ -125,9 +147,37 @@ fn desktop_views() -> Result<()> {
     app.set_prefs(prefs);
     app.window().set_size(LogicalSize::new(982., 650.));
     capture(&app, "dark")?;
-    app.set_modal(5);
+    click(&app, 99., 620.);
+    assert_eq!(app.get_modal(), 5);
     app.set_update_text("Новых сборок для этого канала нет.".into());
     capture(&app, "updates")?;
+    click(&app, 700., 209.);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Channel(UpdateChannel::PreRelease))
+    ));
+    app.invoke_cancel();
+    app.set_incoming("Файлы для проверки".into());
+    app.set_folder(r"C:\Downloads".into());
+    app.set_choices(view::model(vec![
+        Choice {
+            name: "data.bin".into(),
+            size: "2 МБ".into(),
+            checked: true,
+            id: 0,
+        },
+        Choice {
+            name: "index.txt".into(),
+            size: "1 КБ".into(),
+            checked: true,
+            id: 2,
+        },
+    ]));
+    app.invoke_toggle_file(0, false);
+    app.set_modal(3);
+    capture(&app, "choose")?;
+    app.invoke_action("confirm".into());
+    assert!(matches!(rx.try_recv(),Ok(Command::Confirm(_,ids)) if ids==vec![2]));
     app.hide()?;
     Ok(())
 }

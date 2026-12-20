@@ -104,7 +104,7 @@ impl Update {
         Ok(())
     }
 
-    pub async fn download(&self, mut progress: impl FnMut(u8)) -> Result<tempfile::TempPath> {
+    pub async fn download(&self, mut progress: impl FnMut(u8)) -> Result<Package> {
         ensure!(
             cfg!(all(windows, target_arch = "x86_64")),
             "Требуется Windows x64"
@@ -137,18 +137,59 @@ impl Update {
         }
         file.as_file().sync_all()?;
         self.verify(len, hash)?;
-        Ok(file.into_temp_path())
+        Ok(Package {
+            file: file.into_temp_path(),
+            release: self.clone(),
+        })
     }
 }
 
-/// Called after the engine has stopped and the session lock has been released.
-pub fn install(path: tempfile::TempPath) -> Result<()> {
+/// A package can only be obtained from a verified download.
+pub struct Package {
+    file: tempfile::TempPath,
+    release: Update,
+}
+
+impl Update {
+    fn verify_file(&self, path: &std::path::Path) -> Result<()> {
+        let mut file = std::fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        let size = std::io::copy(&mut file, &mut hash)?;
+        self.verify(size, hash)
+    }
+}
+
+/// The Windows self-replace implementation relocates the running exe before
+/// copying its successor. Preserve a second copy until the new process starts.
+pub fn install(package: Package) -> Result<()> {
+    package.release.verify_file(&package.file)?;
     let exe = std::env::current_exe()?;
-    self_replace::self_replace(&path)
-        .context("Не удалось заменить программу. Проверьте права на запись в её папку")?;
-    std::process::Command::new(exe)
-        .spawn()
-        .context("Версия установлена. Запустите StratumBiT вручную")?;
+    let folder = exe.parent().context("Не найдена папка приложения")?;
+    let backup = tempfile::Builder::new()
+        .prefix("StratumBiT-")
+        .suffix(".previous")
+        .tempfile_in(folder)
+        .context("Для обновления нужна запись в папку программы")?
+        .into_temp_path();
+    std::fs::copy(&exe, &backup)?;
+    let swap = || -> Result<()> {
+        self_replace::self_replace(&package.file).context("Не удалось заменить программу")?;
+        package.release.verify_file(&exe)?;
+        std::process::Command::new(&exe)
+            .spawn()
+            .context("Не удалось запустить новую версию")?;
+        Ok(())
+    };
+    if let Err(e) = swap() {
+        if let Err(err) = backup.persist(&exe) {
+            let path = err
+                .path
+                .keep()
+                .context("Не удалось восстановить программу")?;
+            anyhow::bail!("{e:#}. Резервная копия сохранена в {}", path.display());
+        }
+        return Err(e.context("Предыдущая версия восстановлена"));
+    }
     Ok(())
 }
 
@@ -170,6 +211,7 @@ mod tests {
 
     #[test]
     fn channels_filter_drafts_and_compare_numerically_without_downgrades() {
+        client().expect("TLS backend is available");
         let feed = || {
             let mut hidden = release("4.0.0");
             hidden.draft = true;
@@ -208,5 +250,56 @@ mod tests {
                 .verify(2, Sha256::new().chain_update(b"abc"))
                 .is_err()
         );
+    }
+
+    // Only the isolated copy of the test runner ever replaces itself.
+    #[test]
+    fn replace_and_restart() -> Result<()> {
+        use std::{env, fs, process::Command};
+        const COPY: &str = "StratumBiT-update-test.exe";
+        let exe = env::current_exe()?;
+        if exe.file_name().unwrap() == COPY && env::var_os("STRATUM_UPDATER_CHILD").is_some() {
+            let candidate = exe.with_file_name("candidate.exe");
+            let bytes = fs::read(&candidate)?;
+            let release = Update {
+                version: Version::new(1, 2, 3),
+                preview: false,
+                digest: format!("{:x}", Sha256::digest(&bytes)),
+                size: bytes.len() as u64,
+            };
+            return install(Package {
+                file: tempfile::TempPath::try_from_path(candidate)?,
+                release,
+            });
+        }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let source = root.join("candidate.rs");
+        fs::write(
+            &source,
+            r#"fn main(){ std::fs::write("restarted",b"OK").unwrap(); }"#,
+        )?;
+        let built = Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(root.join("candidate.exe"))
+            .current_dir(root)
+            .status()?;
+        ensure!(built.success(), "cannot build update fixture");
+        let copy = root.join(COPY);
+        fs::copy(exe, &copy)?;
+        let status = Command::new(copy)
+            .args(["--exact", "update::tests::replace_and_restart"])
+            .env("STRATUM_UPDATER_CHILD", "yes")
+            .current_dir(root)
+            .status()?;
+        assert!(status.success());
+        for _ in 0..100 {
+            if fs::read(root.join("restarted")).is_ok_and(|b| b == b"OK") {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::bail!("replacement executable did not restart")
     }
 }
