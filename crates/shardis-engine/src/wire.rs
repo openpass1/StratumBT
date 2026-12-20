@@ -1,9 +1,14 @@
-//! A single-file BEP 3 interoperability harness, deliberately limited to
-//! loopback. Call it on a worker thread with trusted v1 metadata and a fresh,
-//! exclusively owned file. No path, tracker or session state comes from a peer.
+//! BEP 3 interoperability on loopback. Use a worker thread, trusted v1
+//! metadata and exclusively owned files. No paths come from a peer.
 
 #[path = "wire_codec.rs"]
 mod codec;
+#[path = "net.rs"]
+mod net;
+#[path = "swarm.rs"]
+mod swarm;
+
+pub use swarm::{SwarmOptions, SwarmResult, SwarmStats};
 
 use std::{
     fs::File,
@@ -27,7 +32,7 @@ fn invalid(message: &'static str) -> io::Error {
 
 /// Metadata supplied by the test controller. The info hash must come from the
 /// original bencoded info dictionary. This module never constructs one.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct V1<'a> {
     info_hash: [u8; 20],
     length: u64,
@@ -35,11 +40,13 @@ pub struct V1<'a> {
     hashes: &'a [[u8; 20]],
 }
 
-/// Only a complete, locally verified snapshot can be served. This bounded
-/// lab copy lets us close the file before accepting an incoming connection.
+/// A bounded snapshot lets the caller release all file handles before serving.
+/// Only verified pieces are advertised, including on partial downloads.
+#[derive(Debug)]
 pub struct Verified<'a> {
     meta: V1<'a>,
     bytes: Vec<u8>,
+    have: Vec<bool>,
 }
 
 impl<'a> V1<'a> {
@@ -98,7 +105,15 @@ impl<'a> V1<'a> {
                 return Err(invalid("seed piece checksum mismatch"));
             }
         }
-        Ok(Verified { meta: *self, bytes })
+        Ok(self.complete(bytes))
+    }
+
+    fn complete(&self, bytes: Vec<u8>) -> Verified<'a> {
+        Verified {
+            meta: *self,
+            bytes,
+            have: vec![true; self.hashes.len()],
+        }
     }
 
     /// Download into a new, empty, readable and writable file. On error the
@@ -127,7 +142,7 @@ impl<'a> V1<'a> {
             }
             offset = end;
         }
-        Ok(Verified { meta: *self, bytes })
+        Ok(self.complete(bytes))
     }
 
     fn fetch_piece(
@@ -213,11 +228,15 @@ impl<'a> V1<'a> {
 }
 
 impl Verified<'_> {
+    pub fn has_piece(&self, index: u32) -> bool {
+        self.have.get(index as usize).copied().unwrap_or(false)
+    }
+
     /// Answer requests from a single accepted loopback connection until
     /// disinterest or disconnect. Returns payload bytes sent, including repeats.
     pub fn serve_one(&self, stream: TcpStream) -> io::Result<u64> {
         let mut peer = Connection::accept(stream, &self.meta)?;
-        peer.advertise_seed()?;
+        peer.advertise(&self.have)?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
         let mut unchoked = false;
@@ -228,6 +247,9 @@ impl Verified<'_> {
                     unchoked = true;
                 }
                 Event::Request(b) if unchoked => {
+                    if !self.has_piece(b.index) {
+                        return Err(invalid("request for an unavailable piece"));
+                    }
                     let start = self.meta.offset(b);
                     let block = &self.bytes[start..start + b.len as usize];
                     peer.send_block(b, block)?;

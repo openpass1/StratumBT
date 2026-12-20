@@ -12,15 +12,18 @@ use ring::rand::{SecureRandom, SystemRandom};
 use super::{BLOCK_SIZE, Block, V1, invalid};
 
 const HEADER: &[u8] = b"\x13BitTorrent protocol";
-const IDLE: Duration = Duration::from_secs(10);
+pub(super) const IDLE: Duration = Duration::from_secs(10);
 pub(super) const TRANSFER_LIMIT: Duration = Duration::from_secs(60);
 pub(super) const FRAME_CAPACITY: usize = BLOCK_SIZE as usize + 9;
 
 pub(super) enum Event<'a> {
     Control,
     Choke,
+    Unchoke,
     Interested,
     NotInterested,
+    Have(u32),
+    Bitfield(Vec<bool>),
     Request(Block),
     Block(Block, &'a [u8]),
     Closed,
@@ -34,7 +37,7 @@ pub(super) struct Connection {
     have: Vec<bool>,
 }
 
-fn local(addr: SocketAddr) -> io::Result<()> {
+pub(super) fn local(addr: SocketAddr) -> io::Result<()> {
     if !addr.ip().is_loopback() {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -42,6 +45,96 @@ fn local(addr: SocketAddr) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+// Copy only the geometry needed to validate frames. No worker owns or borrows
+// the list of hashes, which stays with the piece verifier.
+#[derive(Clone, Copy)]
+pub(super) struct Geometry {
+    info_hash: [u8; 20],
+    count: usize,
+    piece_size: u32,
+    last_size: u32,
+}
+
+impl From<&V1<'_>> for Geometry {
+    fn from(meta: &V1<'_>) -> Self {
+        Self {
+            info_hash: meta.info_hash,
+            count: meta.hashes.len(),
+            piece_size: meta.piece_size,
+            last_size: ((meta.length - 1) % u64::from(meta.piece_size) + 1) as u32,
+        }
+    }
+}
+
+impl Geometry {
+    pub(super) fn handshake(&self) -> io::Result<[u8; 68]> {
+        let mut hello = [0; 68];
+        hello[..20].copy_from_slice(HEADER);
+        hello[28..48].copy_from_slice(&self.info_hash);
+        hello[48..56].copy_from_slice(b"-SH0001-");
+        SystemRandom::new()
+            .fill(&mut hello[56..])
+            .map_err(|_| io::Error::other("peer ID generation failed"))?;
+        Ok(hello)
+    }
+
+    pub(super) fn validate_piece(&self, index: u32) -> io::Result<()> {
+        if index as usize >= self.count {
+            return Err(invalid("unknown piece index"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_block(&self, block: Block) -> io::Result<()> {
+        self.validate_piece(block.index)?;
+        let len = if block.index as usize + 1 == self.count {
+            self.last_size
+        } else {
+            self.piece_size
+        };
+        if !(1..=BLOCK_SIZE).contains(&block.len)
+            || block.begin >= len
+            || block.len > len - block.begin
+        {
+            return Err(invalid("block crosses piece boundary"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_handshake(hello: &[u8; 68], remote: &[u8; 68]) -> io::Result<()> {
+    if &remote[..20] != HEADER || remote[28..48] != hello[28..48] || remote[48..] == hello[48..] {
+        return Err(invalid("unexpected BitTorrent handshake"));
+    }
+    Ok(())
+}
+
+fn frame(id: u8, fields: &[u32], payload: &[u8]) -> Vec<u8> {
+    let size = 1 + 4 * fields.len() + payload.len();
+    let mut frame = Vec::with_capacity(4 + size);
+    frame.extend_from_slice(&(size as u32).to_be_bytes());
+    frame.push(id);
+    for field in fields {
+        frame.extend_from_slice(&field.to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+pub(super) const INTERESTED: &[u8] = &[0, 0, 0, 1, 2];
+
+pub(super) fn request(b: Block) -> Vec<u8> {
+    frame(6, &[b.index, b.begin, b.len], &[])
+}
+
+pub(super) fn cancel(b: Block) -> Vec<u8> {
+    frame(8, &[b.index, b.begin, b.len], &[])
+}
+
+pub(super) fn have(index: u32) -> Vec<u8> {
+    frame(4, &[index], &[])
 }
 
 impl Connection {
@@ -65,69 +158,50 @@ impl Connection {
             choked: true,
             have: vec![false; meta.hashes.len()],
         };
-        let mut hello = [0; 68];
-        hello[..20].copy_from_slice(HEADER);
-        hello[28..48].copy_from_slice(&meta.info_hash);
-        hello[48..56].copy_from_slice(b"-SH0001-");
-        SystemRandom::new()
-            .fill(&mut hello[56..])
-            .map_err(|_| io::Error::other("peer ID generation failed"))?;
+        let hello = Geometry::from(meta).handshake()?;
         if outgoing {
             peer.write_all(&hello)?;
         }
         let mut remote = [0; 68];
         peer.read_exact(&mut remote)?;
-        if &remote[..20] != HEADER
-            || remote[28..48] != meta.info_hash
-            || remote[48..] == hello[48..]
-        {
-            return Err(invalid("unexpected BitTorrent handshake"));
-        }
+        check_handshake(&hello, &remote)?;
         if !outgoing {
             peer.write_all(&hello)?;
         }
         Ok(peer)
     }
 
-    fn send(&mut self, id: u8, fields: &[u32], payload: &[u8]) -> io::Result<()> {
-        let size = 1 + 4 * fields.len() + payload.len();
-        let mut frame = Vec::with_capacity(4 + size);
-        frame.extend_from_slice(&(size as u32).to_be_bytes());
-        frame.push(id);
-        for field in fields {
-            frame.extend_from_slice(&field.to_be_bytes());
-        }
-        frame.extend_from_slice(payload);
-        self.write_all(&frame)
-    }
-
     pub(super) fn interested(&mut self) -> io::Result<()> {
-        self.send(2, &[], &[])
+        self.write_all(INTERESTED)
     }
 
     pub(super) fn request(&mut self, b: Block) -> io::Result<()> {
-        self.send(6, &[b.index, b.begin, b.len], &[])
+        self.write_all(&request(b))
     }
 
     pub(super) fn announce(&mut self, index: u32) -> io::Result<()> {
-        self.send(4, &[index], &[])
+        self.write_all(&have(index))
     }
 
-    pub(super) fn advertise_seed(&mut self) -> io::Result<()> {
-        let pieces = self.have.len();
-        let mut bitfield = vec![u8::MAX; pieces.div_ceil(8)];
-        if !pieces.is_multiple_of(8) {
-            bitfield[pieces / 8] <<= 8 - pieces % 8;
+    pub(super) fn advertise(&mut self, have: &[bool]) -> io::Result<()> {
+        if have.len() != self.have.len() {
+            return Err(invalid("wrong number of pieces in local bitfield"));
         }
-        self.send(5, &[], &bitfield)
+        let mut bitfield = vec![0; have.len().div_ceil(8)];
+        for (index, present) in have.iter().enumerate() {
+            if *present {
+                bitfield[index / 8] |= 0x80 >> (index % 8);
+            }
+        }
+        self.write_all(&frame(5, &[], &bitfield))
     }
 
     pub(super) fn unchoke(&mut self) -> io::Result<()> {
-        self.send(1, &[], &[])
+        self.write_all(&frame(1, &[], &[]))
     }
 
     pub(super) fn send_block(&mut self, b: Block, bytes: &[u8]) -> io::Result<()> {
-        self.send(7, &[b.index, b.begin], bytes)
+        self.write_all(&frame(7, &[b.index, b.begin], bytes))
     }
 
     pub(super) fn can_request(&self, index: u32) -> bool {
@@ -142,59 +216,17 @@ impl Connection {
         let Some(len) = self.frame_len()? else {
             return Ok(Event::Closed);
         };
-        if len == 0 {
-            return Ok(Event::Control);
-        }
-        let frame = buffer
-            .get_mut(..len)
-            .ok_or_else(|| invalid("oversized message"))?;
+        let frame = frame_slice(buffer, len)?;
         self.read_exact(frame)?;
-        let first = std::mem::take(&mut self.first);
-        match &*frame {
-            [0] => {
-                self.choked = true;
-                Ok(Event::Choke)
-            }
-            [1] => {
-                self.choked = false;
-                Ok(Event::Control)
-            }
-            [2] => Ok(Event::Interested),
-            [3] => Ok(Event::NotInterested),
-            [4, index @ ..] if index.len() == 4 => {
-                let i = number(index);
-                meta.piece_len(i)?;
-                self.have[i as usize] = true;
-                Ok(Event::Control)
-            }
-            [5, bits @ ..] if first => {
-                let count = self.have.len();
-                if bits.len() != count.div_ceil(8)
-                    || (!count.is_multiple_of(8) && bits[count / 8] << (count % 8) != 0)
-                {
-                    return Err(invalid("invalid bitfield length or spare bits"));
-                }
-                for (i, flag) in self.have.iter_mut().enumerate() {
-                    *flag = bits[i / 8] & (0x80 >> (i % 8)) != 0;
-                }
-                Ok(Event::Control)
-            }
-            [id @ (6 | 8), body @ ..] if body.len() == 12 => {
-                let b = range(meta, body, number(&body[8..]))?;
-                // No upload queue. A cancellation can only arrive after send.
-                if *id == 6 {
-                    Ok(Event::Request(b))
-                } else {
-                    Ok(Event::Control)
-                }
-            }
-            [7, body @ ..] if body.len() > 8 => {
-                let bytes = &body[8..];
-                let b = range(meta, body, bytes.len() as u32)?;
-                Ok(Event::Block(b, bytes))
-            }
-            _ => Err(invalid("unsupported or malformed message")),
+        let event = Geometry::from(meta).decode(&mut self.first, frame)?;
+        match &event {
+            Event::Choke => self.choked = true,
+            Event::Unchoke => self.choked = false,
+            Event::Have(i) => self.have[*i as usize] = true,
+            Event::Bitfield(bits) => self.have.copy_from_slice(bits),
+            _ => {}
         }
+        Ok(event)
     }
 
     // EOF between complete messages is a normal end for the serving side.
@@ -249,12 +281,67 @@ fn number(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes.try_into().expect("four-byte field"))
 }
 
-fn range(meta: &V1<'_>, body: &[u8], len: u32) -> io::Result<Block> {
-    let index = number(&body[..4]);
-    let begin = number(&body[4..8]);
-    let piece = meta.piece_len(index)?;
-    if !(1..=BLOCK_SIZE).contains(&len) || begin >= piece || len > piece - begin {
-        return Err(invalid("block crosses piece boundary"));
+pub(super) fn frame_slice(buffer: &mut [u8], len: usize) -> io::Result<&mut [u8]> {
+    buffer
+        .get_mut(..len)
+        .ok_or_else(|| invalid("oversized message"))
+}
+
+impl Geometry {
+    fn range(&self, body: &[u8], len: u32) -> io::Result<Block> {
+        let block = Block {
+            index: number(&body[..4]),
+            begin: number(&body[4..8]),
+            len,
+        };
+        self.validate_block(block)?;
+        Ok(block)
     }
-    Ok(Block { index, begin, len })
+
+    // Both blocking and Tokio connections decode only complete frames. A
+    // keepalive doesn't consume the optional initial BITFIELD position.
+    pub(super) fn decode<'a>(&self, first: &mut bool, frame: &'a [u8]) -> io::Result<Event<'a>> {
+        if frame.is_empty() {
+            return Ok(Event::Control);
+        }
+        let first = std::mem::take(first);
+        match frame {
+            [0] => Ok(Event::Choke),
+            [1] => Ok(Event::Unchoke),
+            [2] => Ok(Event::Interested),
+            [3] => Ok(Event::NotInterested),
+            [4, index @ ..] if index.len() == 4 => {
+                let i = number(index);
+                self.validate_piece(i)?;
+                Ok(Event::Have(i))
+            }
+            [5, bits @ ..] if first => {
+                let count = self.count;
+                if bits.len() != count.div_ceil(8)
+                    || (!count.is_multiple_of(8) && bits[count / 8] << (count % 8) != 0)
+                {
+                    return Err(invalid("invalid bitfield length or spare bits"));
+                }
+                let have = (0..count)
+                    .map(|i| bits[i / 8] & (0x80 >> (i % 8)) != 0)
+                    .collect();
+                Ok(Event::Bitfield(have))
+            }
+            [id @ (6 | 8), body @ ..] if body.len() == 12 => {
+                let b = self.range(body, number(&body[8..]))?;
+                // No upload queue. A cancellation can only arrive after send.
+                if *id == 6 {
+                    Ok(Event::Request(b))
+                } else {
+                    Ok(Event::Control)
+                }
+            }
+            [7, body @ ..] if body.len() > 8 => {
+                let bytes = &body[8..];
+                let b = self.range(body, bytes.len() as u32)?;
+                Ok(Event::Block(b, bytes))
+            }
+            _ => Err(invalid("unsupported or malformed message")),
+        }
+    }
 }

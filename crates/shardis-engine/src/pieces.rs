@@ -176,6 +176,18 @@ impl Piece {
         if self.verified() { self.selected } else { 0 }
     }
 
+    pub(crate) fn index(&self) -> u32 {
+        self.key.index
+    }
+
+    /// Constant-time eligibility check for the swarm's rarity index.
+    pub(crate) fn can_request(&self) -> bool {
+        !self.stopping
+            && matches!(&self.phase, Phase::Collecting(blocks)
+                if !blocks.retry.is_empty()
+                    || blocks.slots.len() < self.len.div_ceil(BLOCK_SIZE) as usize)
+    }
+
     /// Times are absolute ticks on the same monotonic clock as `expire`.
     pub fn request(&mut self, peer: u64, deadline: u64) -> Option<Request> {
         let Phase::Collecting(blocks) = &mut self.phase else {
@@ -232,22 +244,49 @@ impl Piece {
         self.release(|_, deadline| now >= deadline)
     }
 
+    /// The picker relinquishes a reservation when its *last* source leaves.
+    pub(crate) fn cancel(&mut self, request: Request) {
+        let Phase::Collecting(blocks) = &mut self.phase else {
+            return;
+        };
+        let index = (request.block.begin / BLOCK_SIZE) as usize;
+        if let Some(slot) = blocks.slots.get_mut(index)
+            && matches!(slot, Slot::Requested { ticket, .. } if *ticket == request)
+        {
+            *slot = Slot::Missing;
+            blocks.retry.push(index);
+        }
+    }
+
     /// Compare the actual wire header and payload size to a live reservation.
     /// A rejected block must be discarded without scheduling any disk work.
     pub fn receive(&mut self, request: Request, block: Block) -> bool {
+        self.receive_from(request, block, request.peer).is_some()
+    }
+
+    /// In endgame two peers can race on the same live ticket. Only the
+    /// picker can authorize a replacement source for that reservation.
+    pub(crate) fn receive_from(
+        &mut self,
+        request: Request,
+        block: Block,
+        source: u64,
+    ) -> Option<Request> {
         let Phase::Collecting(blocks) = &mut self.phase else {
-            return false;
+            return None;
         };
-        let Some(slot) = blocks.slots.get_mut((block.begin / BLOCK_SIZE) as usize) else {
-            return false;
-        };
+        let slot = blocks.slots.get_mut((block.begin / BLOCK_SIZE) as usize)?;
         if block != request.block
             || !matches!(slot, Slot::Requested { ticket, .. } if *ticket == request)
         {
-            return false;
+            return None;
         }
-        *slot = Slot::Writing(request);
-        true
+        let winner = Request {
+            peer: source,
+            ..request
+        };
+        *slot = Slot::Writing(winner);
+        Some(winner)
     }
 
     fn finish_write(&mut self, request: Request, success: bool) -> bool {

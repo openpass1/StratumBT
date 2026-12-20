@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  interoperability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --only-binary=:all: --require-hashes -r crates/shardis-engine/tests/requirements-linux.txt
+      - run: cargo +stable test --locked -p shardis-engine --all-targets -- --include-ignored
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -28,6 +41,13 @@ jobs:
       - run: cargo +stable test --locked --workspace --all-targets
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
+      - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-Engine-Lab-Windows-x64
+          path: target/release/examples/swarm_demo.exe
+          if-no-files-found: error
+          retention-days: 14
       - run: cargo +stable build --locked -p shardis
       - uses: actions/upload-artifact@v6
         with:
