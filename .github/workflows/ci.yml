@@ -44,9 +44,9 @@ jobs:
       - name: Recheck one and five downloads with shared pacing and restart
         run: |
           cargo +stable test --locked -p shardis --lib engine::shardis::concurrent:: -- --nocapture
-      - name: Exercise five TCP seeds and 40 competing upload workers
+      - name: Exercise TCP uploads, Stop with a stalled reader and 40 upload workers
         run: |
-          cargo +stable test --locked -p shardis --lib -- --include-ignored --nocapture five_sustained_uploads forty_backlogged_senders
+          cargo +stable test --locked -p shardis --lib -- --include-ignored --nocapture five_sustained_uploads stop_with_a_pending_write forty_backlogged_senders
       - name: Measure download and upload pacing with short intervals
         run: cargo +stable test --locked -p shardis --lib -- --ignored --nocapture --test-threads=1 measure_inbound_pacing measure_upload_pacing
       - name: Measure rate changes and Stop with no window and a minimized window

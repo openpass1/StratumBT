@@ -147,6 +147,12 @@ impl Limits {
         self.up.lock().unwrap().budget.trace = Some(Vec::new());
     }
 
+    pub(super) fn last_upload_reservation(&self) -> Option<(Instant, usize)> {
+        let up = self.up.lock().unwrap();
+        let trace = up.budget.trace.as_ref()?;
+        Some((trace.last()?.0, trace.len()))
+    }
+
     pub(super) fn take_reservations(&self) -> [Vec<(Instant, u32)>; 2] {
         let down = self.down.lock().unwrap().trace.take().unwrap();
         let up = self.up.lock().unwrap().budget.trace.take().unwrap();

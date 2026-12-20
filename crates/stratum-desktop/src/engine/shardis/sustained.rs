@@ -1,6 +1,9 @@
 //! Five backlogged loopback peers competing for one upload budget.
+mod blocked;
+
 use std::{
     fs,
+    net::SocketAddr,
     num::NonZeroU32,
     path::Path,
     sync::{Arc, atomic::Ordering},
@@ -107,15 +110,26 @@ fn check_rate(events: &[(Instant, u32)]) -> Result<()> {
     Ok(())
 }
 
-async fn exercise(engine: &mut Engine, folder: &Path) -> Result<()> {
+struct Ready {
+    address: SocketAddr,
+    hash: [u8; 20],
+    data: Vec<u8>,
+    state: Arc<State>,
+}
+
+async fn prepare(
+    engine: &mut Engine,
+    folder: &Path,
+    mbps: u32,
+) -> Result<(Arc<super::Limits>, Vec<Ready>)> {
     let mut settings = engine.queue.settings().clone();
     settings.max_downloads = NonZeroU32::new(JOBS as u32);
     // Both budget traces record reservations only when a rate is set.
     settings.download_kib_per_sec = NonZeroU32::new(1024);
-    settings.upload = UploadLimit::Mbps(NonZeroU32::new(MBPS).unwrap());
+    settings.upload = UploadLimit::Mbps(NonZeroU32::new(mbps).unwrap());
     settings.seed_after_completion = true;
     engine.apply(Input::Configure(settings)).await?;
-    assert_eq!(engine.upload_limit_bps(), NonZeroU32::new(BPS));
+    assert_eq!(engine.upload_limit_bps(), NonZeroU32::new(mbps * 125_000));
     let Backend::Shardis(session) = &engine.backend else {
         unreachable!()
     };
@@ -143,10 +157,7 @@ async fn exercise(engine: &mut Engine, folder: &Path) -> Result<()> {
         }
     }
 
-    // Complete every handshake before sending any request. Pipeline one
-    // request per job per round, without waiting for individual responses.
-    let mut peers = Vec::new();
-    let mut states = Vec::new();
+    let mut seeds = Vec::new();
     for (entry, (hash, data)) in engine.queue.entries().iter().zip(files) {
         let run = entry.run_id().context("missing seed")?;
         let Running::Shardis(task) = &engine.active[&run].handle else {
@@ -154,8 +165,25 @@ async fn exercise(engine: &mut Engine, folder: &Path) -> Result<()> {
         };
         assert_eq!(engine.pieces(run)?, [true; PIECES]);
         assert_eq!(entry.downloaded(), FILE_BYTES as u64);
-        peers.push((receiver(task.address, hash, 0xff).await?, data));
-        states.push(task.state.clone());
+        seeds.push(Ready {
+            address: task.address,
+            hash,
+            data,
+            state: task.state.clone(),
+        });
+    }
+    Ok((limits, seeds))
+}
+
+async fn exercise(engine: &mut Engine, folder: &Path) -> Result<()> {
+    let (limits, seeds) = prepare(engine, folder, MBPS).await?;
+    // Complete every handshake before sending any request. Pipeline one
+    // request per job per round, without waiting for individual responses.
+    let mut peers = Vec::new();
+    let mut states = Vec::new();
+    for seed in seeds {
+        peers.push((receiver(seed.address, seed.hash, 0xff).await?, seed.data));
+        states.push(seed.state);
     }
     for index in 0..PIECES {
         for (peer, _) in &mut peers {
@@ -196,8 +224,7 @@ async fn exercise(engine: &mut Engine, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn five_sustained_uploads_share_one_budget() -> Result<()> {
+async fn run(test: impl AsyncFn(&mut Engine, &Path) -> Result<()>) -> Result<()> {
     let home = tempfile::tempdir()?;
     let folder = home.path().join("files");
     fs::create_dir(&folder)?;
@@ -206,9 +233,14 @@ async fn five_sustained_uploads_share_one_budget() -> Result<()> {
         Backend::Shardis(super::Session::new(true)),
         home.path().join("profile/torrents"),
     )?;
-    let result = timeout(Duration::from_secs(15), exercise(&mut engine, &folder)).await;
+    let result = timeout(Duration::from_secs(15), test(&mut engine, &folder)).await;
     timeout(Duration::from_secs(5), engine.shutdown())
         .await
         .context("shutdown stalled")??;
     result.context("sustained uploads stalled")?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn five_sustained_uploads_share_one_budget() -> Result<()> {
+    run(exercise).await
 }
