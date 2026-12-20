@@ -15,7 +15,7 @@ use librqbit::{
 use stratum_core::{Effect, Input, Queue, Report, RunId, Settings, Status, Torrent, Transfer};
 
 use crate::{
-    files::{self, Plan, SelectiveStorage},
+    files::{self, Plan},
     metainfo::{Meta, Preview},
 };
 
@@ -156,18 +156,13 @@ impl Engine {
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
         let folder = t.directory.as_deref().context("Не указана папка")?;
-        files::before_start(t, &meta)?;
+        let storage_factory = files::before_start(t, &meta)?;
         self.meta.insert(t.key.clone(), Arc::new(meta));
         let options = AddTorrentOptions {
             // Gate network activity on the result of the local recheck.
             paused: true,
             overwrite: true,
-            storage_factory: (!t.files.is_empty()).then(|| {
-                Box::new(SelectiveStorage {
-                    ids: t.files.clone(),
-                    scratch: Path::new(&t.source).with_extension("parts"),
-                }) as librqbit::storage::BoxStorageFactory
-            }),
+            storage_factory,
             output_folder: Some(folder.to_owned()),
             only_files: (!t.files.is_empty())
                 .then(|| t.files.iter().map(|&id| id as usize).collect()),
@@ -468,6 +463,21 @@ mod tests {
         assert!(restored.commit(&preview, stale).await.is_err());
         assert!(restored.queue.entries().is_empty());
         assert_eq!(fs::read(&dest)?, b"another version");
+        // Rechecking a file already on disk must not claim it as a new download.
+        fs::write(&dest, &data)?;
+        let matching = restored.plan(&preview, &target, vec![id])?;
+        restored.commit(&preview, matching).await?;
+        loop {
+            restored.tick().await?;
+            match restored.queue.entries()[0].status() {
+                Status::Failed(e) => anyhow::bail!("recheck failed: {e}"),
+                Status::Seeding => break,
+                _ => tokio::time::sleep(Duration::from_millis(80)).await,
+            }
+        }
+        restored.remove(key.clone(), true).await?;
+        assert_eq!(fs::read(&dest)?, data);
+        fs::write(&dest, b"another version")?;
         // Explicit overwrite repairs the data. Shift+Del only removes that file.
         let confirmed = restored.plan(&preview, &target, vec![id])?;
         restored.commit(&preview, confirmed).await?;

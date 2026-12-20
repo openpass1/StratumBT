@@ -74,7 +74,7 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
             let value = match name {
                 "magnet" => row.magnet,
                 "file-path" => file.path,
-                _ => file.name,
+                _ => file.name.rsplit('/').next().unwrap_or_default().into(),
             };
             ensure!(!value.is_empty(), "Нет данных для копирования");
             arboard::Clipboard::new()?.set_text(value.to_string())?;
@@ -262,6 +262,7 @@ fn bind(app: &App, tx: Sender) {
         };
         match event {
             WindowEvent::DroppedFile(path) if app.get_modal() == 0 => {
+                app.set_menu(0);
                 if path
                     .extension()
                     .is_some_and(|s| s.eq_ignore_ascii_case("torrent"))

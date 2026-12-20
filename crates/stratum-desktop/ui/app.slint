@@ -396,7 +396,7 @@ export component App inherits Window {
                     Label { text: root.remove-row.name; font-size: 15px; font-weight: 600; wrap: word-wrap; max-height: 42px; }
                     Hint { text: root.remove-row.path; wrap: char-wrap; max-height: 42px; }
                     Label {
-                        text: root.with-files ? "Будут безвозвратно удалены данные этой раздачи, включая незавершённые загрузки. Выбрано файлов — " + root.remove-row.file-count + "." : "Клиент остановит раздачу и уберёт её из списка. Все файлы останутся на диске.";
+                        text: root.with-files ? "Клиент безвозвратно удалит созданные и перезаписанные файлы, включая недокачанные. Пропущенные файлы и неизменённые оригиналы останутся на диске. Выбрано файлов — " + root.remove-row.file-count + "." : "Клиент остановит раздачу и уберёт её из списка. Все файлы останутся на диске.";
                         wrap: word-wrap; color: root.with-files ? Colors.red : Colors.text; vertical-stretch: 1;
                     }
                     HorizontalLayout {

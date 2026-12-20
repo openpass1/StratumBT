@@ -2,10 +2,47 @@ use super::*;
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
 use slint::LogicalSize;
 
-fn capture(app: &App, name: &str) -> Result<()> {
+// Render the same assets Slint uses for the window and tray, at actual UI sizes.
+slint::slint! {
+    #[edition = "1.19"]
+    export component Marks inherits Window {
+        width: 940px; height: 282px;
+        default-font-family: "Segoe UI";
+        background: #f3f6fb;
+        for i in 2: sample := Rectangle {
+            x: i * 470px; width: 470px;
+            property <image> mark: i == 0 ? @image-url("../ui/icons/sparsis.svg") : @image-url("../ui/icons/shardis.svg");
+            property <string> name: i == 0 ? "Sparsis" : "Shardis";
+            Image { x: 42px; y: 33px; width: 116px; height: 116px; source: parent.mark; }
+            Text { x: 183px; y: 49px; text: parent.name; font-size: 41px; font-weight: 700; letter-spacing: -1px; color: #172541; }
+            Text { x: 185px; y: 108px; text: i == 0 ? "Сеть из связанных узлов" : "Целое из фрагментов"; font-size: 16px; color: #506583; }
+            Rectangle {
+                height: 100px; y: 182px; background: #101933;
+                HorizontalLayout {
+                    padding-left: 46px; padding-right: 51px; spacing: 12px; cross-axis-alignment: center;
+                    Image { width: 34px; height: 34px; source: sample.mark; }
+                    Text { text: sample.name; color: #eef4ff; font-size: 23px; font-weight: 700; letter-spacing: -0.5px; horizontal-stretch: 1; }
+                    Image { width: 24px; height: 24px; source: sample.mark; }
+                    Text { text: "24"; font-size: 12px; color: #a4b7da; }
+                    Rectangle { width: 4px; }
+                    Image { width: 16px; height: 16px; source: sample.mark; }
+                    Text { text: "16"; font-size: 12px; color: #a4b7da; }
+                }
+            }
+        }
+        Rectangle { width: 1px; x: 470px; height: 182px; background: #d7e0f0; }
+        Rectangle { width: 1px; x: 470px; height: 100px; y: 182px; background: #293855; }
+    }
+}
+
+fn capture(app: &impl ComponentHandle, name: &str) -> Result<()> {
     slint::platform::update_timers_and_animations();
     let buffer = app.window().take_snapshot()?;
-    assert!(buffer.width() >= 930 && buffer.height() >= 600);
+    if name == "identities" {
+        assert_eq!((buffer.width(), buffer.height()), (940, 282));
+    } else {
+        assert!(buffer.width() >= 930 && buffer.height() >= 600);
+    }
     if let Some(directory) = std::env::var_os("STRATUM_SCREENSHOTS") {
         let path = std::path::Path::new(&directory).join(format!("{name}.png"));
         let mut png = png::Encoder::new(
@@ -49,6 +86,10 @@ fn desktop_views() -> Result<()> {
         threading: false,
     })))
     .unwrap();
+    let marks = Marks::new()?;
+    marks.show()?;
+    capture(&marks, "identities")?;
+    marks.hide()?;
     let app = App::new()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx);
@@ -102,7 +143,10 @@ fn desktop_views() -> Result<()> {
             down: down.into(),
             up: up.into(),
             eta: eta.into(),
-            downloaded: "4,0 ГБ".into(),
+            downloaded: [
+                "4,0 ГБ", "2,8 ГБ", "0 Б", "147 МБ", "0 Б", "345 МБ", "3,7 ГБ", "43 МБ",
+            ][i]
+                .into(),
             path: prefs.folder.clone(),
             note: "Папка загрузки   ·   C:\\Downloads".into(),
             seeds: ["12", "—", "—", "—", "—", "0", "0", "—"][i].into(),
@@ -110,7 +154,8 @@ fn desktop_views() -> Result<()> {
             file_count: 2,
             magnet: "magnet:?xt=urn:btih:example".into(),
             stop: true,
-            lower: true,
+            raise: i > 0 && state == 2,
+            lower: i < 4,
             ..Default::default()
         })
         .collect();
@@ -153,6 +198,8 @@ fn desktop_views() -> Result<()> {
     click(&app, 65., 41.);
     assert_eq!(app.get_modal(), 7);
     capture(&app, "brands")?;
+    click(&app, 810., 408.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Brand(2))));
     app.invoke_cancel();
     prefs.brand = 2;
     app.set_prefs(prefs.clone());
@@ -162,12 +209,19 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_current().key.as_str(), "1");
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
     capture(&app, "menu")?;
+    click(&app, 460., 506.);
+    assert_eq!(app.get_modal(), 6);
+    assert_eq!(app.get_remove_row().key.as_str(), "1");
+    assert!(!app.get_with_files());
+    app.invoke_cancel();
+    right(&app, 353., 198.);
+    assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
     // A worker refresh during confirmation must not retarget deletion.
     assert!(delete_shortcut(&app, ModifiersState::SHIFT));
     assert!(app.get_with_files());
     assert_eq!(app.get_modal(), 6);
-    app.set_current(first.clone());
     capture(&app, "remove")?;
+    app.set_current(first.clone());
     app.invoke_action("remove".into());
     assert!(matches!(rx.try_recv(),Ok(Command::Remove(k,true)) if k=="1"));
     app.set_pending_action(false);
@@ -181,7 +235,11 @@ fn desktop_views() -> Result<()> {
     right(&app, 318., 115.);
     assert_eq!(app.get_menu(), 3);
     capture(&app, "columns")?;
-    app.set_menu(0);
+    click(&app, 343., 350.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Column(6))));
+    click(&app, 389., 445.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Column(-1))));
+    assert_eq!(app.get_menu(), 0);
     app.set_lines(view::model(vec![Line {
         name: "Ubuntu 24.04.2 LTS.iso".into(),
         value: "4,0 ГБ из 5,9 ГБ".into(),
@@ -194,6 +252,7 @@ fn desktop_views() -> Result<()> {
     right(&app, 329., 624.);
     assert_eq!(app.get_menu(), 2);
     capture(&app, "files-menu")?;
+    assert!(!delete_shortcut(&app, ModifiersState::empty()));
     app.set_menu(0);
     app.set_tab(0);
     click(&app, 419., 42.);
@@ -251,6 +310,12 @@ fn desktop_views() -> Result<()> {
     capture(&app, "choose")?;
     app.invoke_action("confirm".into());
     assert!(matches!(rx.try_recv(),Ok(Command::Confirm(_,ids)) if ids==vec![2]));
+    app.set_pending_action(false);
+    app.set_modal(8);
+    app.invoke_action("overwrite".into());
+    app.invoke_action("overwrite".into());
+    assert!(matches!(rx.try_recv(), Ok(Command::Overwrite)));
+    assert!(rx.try_recv().is_err());
     app.hide()?;
     Ok(())
 }

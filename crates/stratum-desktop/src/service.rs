@@ -363,7 +363,9 @@ pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Comman
     let session = Session::new_with_opts(profile.clone(), options).await?;
     let mut engine = Engine::new(queue, session.clone(), profile.join("torrents"));
     if engine.queue.settings().default_directory.is_none() {
-        let folder = dirs::download_dir().unwrap_or_else(|| profile.join("Downloads"));
+        let folder = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|dir| dir.join("Downloads")))
+            .context("Не удалось определить папку загрузок")?;
         std::fs::create_dir_all(&folder)?;
         let mut s = engine.queue.settings().clone();
         s.default_directory = Some(folder.to_string_lossy().into_owned());

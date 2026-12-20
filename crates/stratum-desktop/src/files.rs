@@ -5,6 +5,10 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -265,7 +269,7 @@ impl Plan {
                 "Файлы изменились. Проверьте выбор ещё раз"
             );
             let stamp = if let Some(current) = current {
-                ownership.reused.insert(f.id, current.clone());
+                ownership.reused.insert(f.id);
                 current
             } else {
                 let parent = path.parent().context("Не указан каталог файла")?;
@@ -330,7 +334,7 @@ impl Drop for Reservations {
 #[derive(Default, Serialize, Deserialize)]
 struct Ownership {
     files: BTreeMap<u32, Stamp>,
-    reused: BTreeMap<u32, Stamp>,
+    reused: BTreeSet<u32>,
     owns_root: bool,
 }
 
@@ -339,9 +343,17 @@ impl Ownership {
         Path::new(&t.source).with_extension("targets")
     }
     fn load(t: &Torrent) -> Result<Self> {
+        inspect_file(&Self::path(t))?;
         match fs::read(Self::path(t)) {
             Ok(raw) => {
-                let index: Self = serde_json::from_slice(&raw)?;
+                // First line is the original manifest. Subsequent JSON lines
+                // record the first real modification of each reused file.
+                let mut lines = raw.split(|&byte| byte == b'\n');
+                let mut index: Self = serde_json::from_slice(lines.next().unwrap_or_default())?;
+                for line in lines.filter(|line| !line.is_empty()) {
+                    let [id]: [u32; 1] = serde_json::from_slice(line)?;
+                    index.reused.remove(&id);
+                }
                 ensure!(
                     !index.files.is_empty(),
                     "Пустой список файлов. Данные сохранены"
@@ -373,17 +385,32 @@ impl Ownership {
     }
 }
 
-pub fn before_start(t: &Torrent, meta: &Meta) -> Result<()> {
+pub fn before_start(t: &Torrent, meta: &Meta) -> Result<Option<BoxStorageFactory>> {
     let root = output(t)?;
     check_directory(root)?;
     let mut ownership = Ownership::load(t)?;
     let legacy = ownership.files.is_empty();
+    let mut originals = BTreeMap::new();
     let mut changed = false;
     for f in meta.files.iter().filter(|f| selected(&t.files, f.id)) {
         let path = root.join(&f.name);
         let stamp = match inspect_file(&path)? {
             Some(current) if !legacy => {
                 ownership.verify(f.id, &current, &path)?;
+                if ownership.reused.contains(&f.id) {
+                    ensure!(
+                        ownership.files.get(&f.id) == Some(&current),
+                        "Файл изменился после подтверждения. Добавьте торрент заново — {}",
+                        path.display()
+                    );
+                    originals.insert(
+                        f.id as usize,
+                        Original {
+                            size: current.size,
+                            changed: AtomicBool::new(false),
+                        },
+                    );
+                }
                 continue;
             }
             Some(current) => current,
@@ -399,13 +426,36 @@ pub fn before_start(t: &Torrent, meta: &Meta) -> Result<()> {
     if changed {
         ownership.save(t)?;
     }
-    Ok(())
+    if t.files.is_empty() && originals.is_empty() {
+        return Ok(None);
+    }
+    let guard = if originals.is_empty() {
+        None
+    } else {
+        Some(Arc::new(WriteLog {
+            originals,
+            log: Mutex::new(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(Ownership::path(t))?,
+            ),
+        }))
+    };
+    Ok(Some(Box::new(SelectiveStorage {
+        ids: t.files.clone(),
+        scratch: Path::new(&t.source).with_extension("parts"),
+        guard,
+    })))
 }
 
 pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Result<()> {
     let root = output(t)?;
     check_directory(root)?;
     let ownership = Ownership::load(t)?;
+    ensure!(
+        !ownership.files.is_empty(),
+        "Сначала возобновите раздачу для проверки файлов старой версии"
+    );
     let mut victims = vec![];
     let mut dirs = BTreeSet::new();
     // Validate the entire selection before removing even the first file.
@@ -420,7 +470,7 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
             continue;
         };
         ownership.verify(f.id, &current, &path)?;
-        if ownership.reused.get(&f.id) == Some(&current) {
+        if ownership.reused.contains(&f.id) {
             continue;
         }
         if ownership.owns_root {
@@ -449,9 +499,10 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
 /// librqbit opens *all* files, because a selected piece can span multiple
 /// neighbours. Keep those boundary bytes away from unselected user files.
 #[derive(Clone)]
-pub struct SelectiveStorage {
-    pub ids: Vec<u32>,
-    pub scratch: PathBuf,
+struct SelectiveStorage {
+    ids: Vec<u32>,
+    scratch: PathBuf,
+    guard: Option<Arc<WriteLog>>,
 }
 
 use librqbit::{
@@ -496,10 +547,99 @@ impl StorageFactory for SelectiveStorage {
         };
         let mut storage = self.create(shared, &mapped)?;
         storage.init(shared, &mapped)?;
+        if let Some(log) = self.guard.clone() {
+            return Ok(Box::new(CheckedStorage {
+                inner: storage,
+                log,
+            }));
+        }
         Ok(storage)
     }
     fn clone_box(&self) -> BoxStorageFactory {
         Box::new(self.clone())
+    }
+}
+
+// A timestamp is not evidence that the torrent wrote anything. Even
+// setting the length to the existing value may update it. Keep a compact
+// journal only for files the user already had before adding the torrent.
+struct Original {
+    size: u64,
+    changed: AtomicBool,
+}
+
+struct WriteLog {
+    originals: BTreeMap<usize, Original>,
+    log: Mutex<fs::File>,
+}
+
+impl WriteLog {
+    fn original(&self, id: usize) -> Option<&Original> {
+        self.originals
+            .get(&id)
+            .filter(|f| !f.changed.load(Ordering::Acquire))
+    }
+
+    fn record(&self, id: usize, file: &Original) -> Result<()> {
+        let mut log = self
+            .log
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ошибка журнала файлов"))?;
+        if !file.changed.load(Ordering::Relaxed) {
+            // A one-element JSON array makes torn records fail closed.
+            log.write_all(format!("\n[{id}]").as_bytes())?;
+            file.changed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+struct CheckedStorage {
+    inner: Box<dyn TorrentStorage>,
+    log: Arc<WriteLog>,
+}
+
+impl TorrentStorage for CheckedStorage {
+    fn init(&mut self, shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> Result<()> {
+        self.inner.init(shared, metadata)
+    }
+    fn pread_exact(&self, id: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.pread_exact(id, offset, buf)
+    }
+    fn pwrite_all(&self, id: usize, offset: u64, data: &[u8]) -> Result<()> {
+        let Some(file) = self.log.original(id) else {
+            return self.inner.pwrite_all(id, offset, data);
+        };
+        // A missing piece may straddle a complete original and an unselected
+        // neighbour. Don't write the original half back if it already matches.
+        let mut current = vec![0; data.len()];
+        if self.inner.pread_exact(id, offset, &mut current).is_ok() && current == data {
+            return Ok(());
+        }
+        self.inner.pwrite_all(id, offset, data)?;
+        self.log.record(id, file)
+    }
+    fn ensure_file_length(&self, id: usize, len: u64) -> Result<()> {
+        let Some(file) = self.log.original(id) else {
+            return self.inner.ensure_file_length(id, len);
+        };
+        if file.size == len {
+            return Ok(());
+        }
+        self.inner.ensure_file_length(id, len)?;
+        self.log.record(id, file)
+    }
+    fn take(&self) -> Result<Box<dyn TorrentStorage>> {
+        Ok(Box::new(Self {
+            inner: self.inner.take()?,
+            log: self.log.clone(),
+        }))
+    }
+    fn remove_file(&self, _id: usize, _path: &Path) -> Result<()> {
+        bail!("Удаление доступно только через проверку списка файлов")
+    }
+    fn remove_directory_if_empty(&self, _path: &Path) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -598,9 +738,11 @@ mod tests {
         fs::write(&last, b"done")?;
         assert!(remove_selected(t, &preview.meta, &busy).is_err());
         assert!(last.exists());
+        fs::write(&first, b"edited after confirmation")?;
+        assert!(before_start(t, &preview.meta).is_err());
         remove_selected(t, &preview.meta, &HashSet::new())?;
         assert!(!last.exists());
-        assert_eq!(fs::read(first)?, b"ok");
+        assert_eq!(fs::read(first)?, b"edited after confirmation");
         Ok(())
     }
 
