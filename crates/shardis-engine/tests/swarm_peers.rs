@@ -382,7 +382,10 @@ fn mixed_failure(choke_during_retry: bool) -> io::Result<()> {
     )?;
     assert_eq!(stats.hash_failures, 2);
     let good_bytes = ((2 + mixed_attempts) * SIZE) as u64;
-    assert_eq!(stats.by_peer, [(6 * SIZE + 1) as u64 - good_bytes, good_bytes]);
+    assert_eq!(
+        stats.by_peer,
+        [(6 * SIZE + 1) as u64 - good_bytes, good_bytes]
+    );
     assert_eq!(stats.network_bytes, (6 * SIZE + 1) as u64);
     Ok(())
 }

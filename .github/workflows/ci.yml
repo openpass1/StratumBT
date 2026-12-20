@@ -19,7 +19,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -m pip install --only-binary=:all: --require-hashes -r crates/shardis-engine/tests/requirements-linux.txt
+      - run: >-
+          python -m pip install --only-binary=:all: --require-hashes
+          -r crates/shardis-engine/tests/requirements-linux.txt
       - run: cargo +stable test --locked -p shardis-engine --all-targets -- --include-ignored
 
   windows:
