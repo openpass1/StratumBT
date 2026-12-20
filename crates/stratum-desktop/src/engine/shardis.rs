@@ -3,6 +3,8 @@
 mod discovery;
 mod disk;
 #[cfg(test)]
+mod live_upload;
+#[cfg(test)]
 mod reconnect;
 mod seed;
 mod state;
@@ -27,7 +29,7 @@ use shardis_engine::{
     network::{Network, Scope},
     storage::Layout,
     tracker::Announce,
-    wire::SwarmOptions,
+    wire::{LiveStorage, SwarmOptions},
 };
 use stratum_core::Torrent;
 
@@ -195,16 +197,15 @@ pub(super) struct Task {
 
 impl Task {
     pub fn snapshot(&self) -> Result<Snapshot> {
+        // A terminated worker has already published its specific error.
+        let finished = self
+            .join
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|j| j.is_finished());
         let snapshot = self.state.snapshot()?;
-        ensure!(
-            !self
-                .join
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|j| j.is_finished()),
-            "Передача Shardis прервана"
-        );
+        ensure!(!finished, "Передача Shardis прервана");
         Ok(snapshot)
     }
     pub fn pieces(&self) -> Vec<bool> {
@@ -218,7 +219,11 @@ impl Task {
     }
     pub fn resume(&self) -> Result<()> {
         self.state.resume();
-        self.tx.send(()).context("Передача уже остановлена")
+        if self.tx.send(()).is_err() {
+            self.state.snapshot()?;
+            anyhow::bail!("Передача уже остановлена");
+        }
+        Ok(())
     }
     pub(super) fn cancel(&self) {
         self.state.stop.store(true, Ordering::Release);
@@ -253,6 +258,22 @@ impl Drop for Task {
     }
 }
 
+// An upload worker can stop the task while this thread awaits the
+// scheduler's acknowledgement. A socket failure is not a scheduler message.
+fn wait_for_resume(rx: &mpsc::Receiver<()>, state: &State) -> bool {
+    while !state.stopped() {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(()) => return !state.stopped(),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                state.stop.store(true, Ordering::Release);
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn run(
     scope: Scope,
     torrent: &TorrentFile,
@@ -277,6 +298,7 @@ fn run(
         },
     };
 
+    let transfer = LiveStorage::new(v1, layout, disk, &options, Duration::from_secs(86400))?;
     thread::scope(|threads| {
         // This guard is dropped before scope joins the discovery worker,
         // including on storage errors and panic paths.
@@ -292,12 +314,33 @@ fn run(
                     thread::sleep(Duration::from_millis(25));
                 }
             })?;
+        let uploads = thread::Builder::new()
+            .name("shardis-listener".into())
+            .spawn_scoped(threads, || {
+                // Initial checks (including an already complete torrent) must
+                // acquire the appropriate queue slot before any network I/O.
+                while !state.stopped() {
+                    if state.started.load(Ordering::Acquire) {
+                        if let Err(e) = seed::serve(&listener, scope, &transfer, state) {
+                            state.fail(format!("Shardis · Ошибка раздачи. {e}"));
+                            state.stop.store(true, Ordering::Release);
+                        }
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })?;
         let mut checking = true;
         let mut published = None::<Instant>;
-        let result = v1.download_storage(&[], layout, disk, &options, |p| {
+        transfer.download(&[], |p| {
             let checked = checking && !p.checking;
             let done = p.selected_bytes == p.verified_bytes;
             if !p.checking {
+                // Pause payload reservations before the final HAVE becomes
+                // visible. Existing connections survive the phase change.
+                if done {
+                    state.await_seed_permission();
+                }
                 state
                     .left
                     .store(length - p.verified_piece_bytes, Ordering::Release);
@@ -314,8 +357,8 @@ fn run(
                 // the scheduler's slot before any tracker or peer request.
                 if !state.started.load(Ordering::Acquire) {
                     state.phase(Phase::Ready, false);
-                    if rx.recv().is_err() {
-                        state.stop.store(true, Ordering::Release);
+                    if !wait_for_resume(&rx, state) {
+                        return;
                     }
                 }
                 state.wait_candidates();
@@ -325,16 +368,29 @@ fn run(
         if state.stopped() {
             return Ok(());
         }
-        // Finish write handles in the scheduler before permitting reads
-        // from incoming peers. A completed check may have had no download.
         state.phase(Phase::Ready, true);
-        if rx.recv().is_err() || state.stopped() {
+        if !wait_for_resume(&rx, state) {
             return Ok(());
         }
-        let verified = result
-            .verified
-            .with_upload_timeout(Duration::from_secs(86400))?
-            .with_upload_stop(state.stop.clone());
-        seed::serve(&listener, scope, verified, layout, disk, state)
+        // Keep the same listener, verified map and upload budget when
+        // the queue switches from downloading to seeding.
+        uploads
+            .join()
+            .map_err(|_| io::Error::other("Ошибка потока раздачи"))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_source_error_during_transition_stops_the_scheduler_wait() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let (_tx, rx) = mpsc::channel();
+    state.fail("original disk error".into());
+    state.stop.store(true, Ordering::Release);
+    state.fail("cancelled".into());
+    assert!(!wait_for_resume(&rx, &state));
+    assert_eq!(
+        state.snapshot().err().unwrap().to_string(),
+        "original disk error"
+    );
 }

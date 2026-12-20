@@ -10,11 +10,10 @@ use std::{
 
 use shardis_engine::{
     network::Scope,
-    storage::Layout,
-    wire::{DiskVerified, UploadEvent},
+    wire::{DiskVerified, LiveStorage, UploadEvent},
 };
 
-use super::{State, disk::Disk};
+use super::State;
 
 const MAX_UPLOADS: usize = 8;
 const POLL: Duration = Duration::from_millis(20);
@@ -41,9 +40,7 @@ impl Upload<'_> {
 pub(super) fn serve(
     listener: &TcpListener,
     scope: Scope,
-    verified: DiskVerified<'_>,
-    layout: &Layout,
-    disk: &Disk,
+    transfer: &LiveStorage<'_, '_>,
     state: &State,
 ) -> io::Result<()> {
     thread::scope(|workers| {
@@ -82,15 +79,12 @@ pub(super) fn serve(
                     }
                     stream.set_nonblocking(false)?;
                     let socket = stream.try_clone()?;
-                    let seed = &verified;
                     let worker = thread::Builder::new()
                         .name("shardis-upload".into())
                         .spawn_scoped(workers, move || {
                             let mut connected = false;
-                            let result = seed.serve_storage_observed(
+                            let result = transfer.serve(
                                 stream,
-                                layout,
-                                disk,
                                 |bytes| state.reserve(bytes),
                                 |event| match event {
                                     UploadEvent::Connected => {

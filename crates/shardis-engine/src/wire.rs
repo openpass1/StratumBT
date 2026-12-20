@@ -1,6 +1,8 @@
 //! BEP 3 interoperability. Use a worker thread, trusted v1
 //! metadata and exclusively owned files. No paths come from a peer.
 
+#[path = "wire_availability.rs"]
+mod availability;
 #[path = "wire_codec.rs"]
 mod codec;
 #[path = "net.rs"]
@@ -8,7 +10,10 @@ mod net;
 #[path = "swarm.rs"]
 mod swarm;
 
-pub use swarm::{DiskResult, DiskVerified, Progress, SwarmOptions, SwarmResult, SwarmStats};
+pub(crate) use availability::{Availability, PieceLog};
+pub use swarm::{
+    DiskResult, DiskVerified, LiveStorage, Progress, SwarmOptions, SwarmResult, SwarmStats,
+};
 
 use std::{
     fs::File,
@@ -292,7 +297,7 @@ impl Verified<'_> {
         )?;
         self.meta.serve(
             peer,
-            &self.have,
+            Availability::Fixed(&self.have),
             |_| {},
             |peer, b| {
                 // Only bounded snapshots can reach this path.
@@ -311,23 +316,32 @@ impl V1<'_> {
     fn serve(
         &self,
         mut peer: Connection,
-        have: &[bool],
+        availability: Availability<'_>,
         mut observe: impl FnMut(UploadEvent),
         mut send: impl FnMut(&mut Connection, Block) -> io::Result<()>,
     ) -> io::Result<u64> {
         observe(UploadEvent::Connected);
-        peer.advertise(have)?;
+        let mut advertised = availability.start(self.hashes.len())?;
+        // A peer can send NOT_INTERESTED based on the old bitfield just
+        // as our last HAVE is leaving the socket. Keep accepting renewed
+        // interest even once the publication log is exhausted.
+        let joined_while_downloading = advertised.live();
+        peer.advertise(&advertised.have)?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
+        let mut interested = false;
         let mut unchoked = false;
         loop {
-            match peer.receive(self, &mut frame)? {
-                Event::Interested if !unchoked => {
-                    peer.unchoke()?;
-                    unchoked = true;
+            match peer.receive_with_idle(self, &mut frame, |p| advertised.update(p))? {
+                Event::Interested => {
+                    interested = true;
+                    if !unchoked {
+                        peer.unchoke()?;
+                        unchoked = true;
+                    }
                 }
-                Event::Request(b) if unchoked => {
-                    if !have[b.index as usize] {
+                Event::Request(b) if interested && unchoked => {
+                    if !advertised.have[b.index as usize] {
                         return Err(invalid("request for an unavailable piece"));
                     }
                     send(&mut peer, b)?;
@@ -335,6 +349,9 @@ impl V1<'_> {
                     sent += u64::from(b.len);
                 }
                 Event::Request(_) => return Err(invalid("request before unchoke")),
+                // A downloader waiting for a useful HAVE can change its
+                // mind. Disinterest does not revoke the existing unchoke.
+                Event::NotInterested if joined_while_downloading => interested = false,
                 Event::NotInterested | Event::Closed => return Ok(sent),
                 Event::Block(..) => return Err(invalid("unsolicited data from downloader")),
                 _ => {}

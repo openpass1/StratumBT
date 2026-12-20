@@ -8,7 +8,7 @@ mod seed;
 #[path = "swarm/session.rs"]
 mod session;
 
-pub use seed::DiskVerified;
+pub use seed::{DiskVerified, LiveStorage};
 
 use std::{
     io::{self, ErrorKind},
@@ -222,13 +222,9 @@ impl<'a> V1<'a> {
         )?;
         Ok(DiskResult {
             verified: DiskVerified {
-                meta: *self,
+                upload: seed::Uploader::new(*self, options),
                 have,
                 layout: seed::Source::Files(layout),
-                scope: options.network.scope,
-                peer_id: options.network.peer_id,
-                upload_stop: None,
-                upload_timeout: codec::TRANSFER_LIMIT,
             },
             stats,
         })
@@ -244,7 +240,7 @@ impl<'a> V1<'a> {
         options: &SwarmOptions,
         report: impl FnMut(&Progress),
     ) -> io::Result<DiskResult<'a>> {
-        self.host_transfer(None, layout, io, options, report)
+        self.host_transfer(None, layout, io, options, None, report)
     }
 
     /// Recheck the authorized files, then fetch only missing pieces. The
@@ -258,7 +254,7 @@ impl<'a> V1<'a> {
         options: &SwarmOptions,
         report: impl FnMut(&Progress),
     ) -> io::Result<DiskResult<'a>> {
-        self.host_transfer(Some(peers), layout, io, options, report)
+        self.host_transfer(Some(peers), layout, io, options, None, report)
     }
 
     fn host_transfer(
@@ -267,10 +263,12 @@ impl<'a> V1<'a> {
         layout: &Layout,
         io: &dyn FileIo,
         options: &SwarmOptions,
+        live: Option<&super::PieceLog>,
         mut report: impl FnMut(&Progress),
     ) -> io::Result<DiskResult<'a>> {
         layout.validate(self.info_hash, self.length, io)?;
         let target = disk::Target::Host {
+            live,
             layout,
             io,
             progress: Progress {
@@ -287,13 +285,9 @@ impl<'a> V1<'a> {
             self.transfer(peers, target, options, &mut Buffer::Disk(&mut scratch))?;
         Ok(DiskResult {
             verified: DiskVerified {
-                meta: *self,
+                upload: seed::Uploader::new(*self, options),
                 have,
                 layout: seed::Source::Host(layout.clone()),
-                scope: options.network.scope,
-                peer_id: options.network.peer_id,
-                upload_stop: None,
-                upload_timeout: codec::TRANSFER_LIMIT,
             },
             stats,
         })

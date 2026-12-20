@@ -1,7 +1,10 @@
 //! Reuse the desktop's authorized storage plan and handle lifetime barrier.
 use std::{
     io,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use shardis_engine::storage::FileIo;
@@ -36,10 +39,18 @@ impl FileIo for Disk {
     }
 
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        // A single piece can span many small files. Check between spans
+        // to keep shutdown responsive.
+        if self.1.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.0.read(id, offset, buf).map_err(failure)
     }
 
     fn write(&self, id: u32, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.1.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.0.write(id, offset, data).map_err(failure)
     }
 }

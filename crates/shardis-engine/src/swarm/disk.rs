@@ -25,6 +25,7 @@ pub(super) const CAPACITY: usize = 16;
 pub(super) enum Target<'a> {
     Files(Storage),
     Host {
+        live: Option<&'a crate::wire::PieceLog>,
         layout: &'a Layout,
         io: &'a dyn FileIo,
         progress: Progress,
@@ -56,6 +57,7 @@ impl Target<'_> {
 
     pub(super) fn checked(&mut self, meta: V1<'_>, index: u32, valid: bool) -> io::Result<()> {
         let Self::Host {
+            live,
             layout,
             progress,
             report,
@@ -86,6 +88,12 @@ impl Target<'_> {
             progress.verified_piece_bytes += u64::from(meta.piece_len(index)?);
         }
         report(progress);
+        // Only a successful full-piece hash may publish availability.
+        // The !present guard above keeps this append-only log bounded by
+        // the torrent's piece count, including across peer group changes.
+        if valid && let Some(live) = live {
+            live.push(index);
+        }
         Ok(())
     }
 

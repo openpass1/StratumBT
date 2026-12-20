@@ -46,5 +46,6 @@ resvg = { version = "0.49", default-features = false }
 slint-build = "=1.19.1"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util"] }
 png = "0.18"
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }

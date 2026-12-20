@@ -21,6 +21,7 @@ pub(super) const IDLE: Duration = Duration::from_secs(10);
 pub(super) const PUBLIC_IDLE: Duration = Duration::from_secs(180);
 pub(super) const TRANSFER_LIMIT: Duration = Duration::from_secs(60);
 pub(super) const FRAME_CAPACITY: usize = BLOCK_SIZE as usize + 9;
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(super) enum Event<'a> {
     Control,
@@ -90,10 +91,8 @@ impl Interruptible {
                     .reregister(&mut self.stream, mio::Token(0), interest)?;
                 self.interest = interest;
             }
-            self.poll.poll(
-                &mut self.events,
-                Some(remaining.min(Duration::from_millis(100))),
-            )?;
+            self.poll
+                .poll(&mut self.events, Some(remaining.min(POLL_INTERVAL)))?;
         }
     }
 }
@@ -136,6 +135,59 @@ fn nat_allows_a_private_bind_but_never_a_private_public_peer() {
     assert!(endpoints(Scope::Public, local, peer).is_err());
     assert!(endpoints(Scope::Loopback, nat, local).is_err());
     assert!(endpoints(Scope::Loopback, local, peer).is_err());
+}
+
+#[test]
+fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Result<()> {
+    use std::{
+        net::{Ipv4Addr, TcpListener},
+        thread,
+    };
+    let meta = V1::new([2; 20], 3, BLOCK_SIZE, &[[0; 20]])?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut client = TcpStream::connect_timeout(&listener.local_addr()?, IDLE)?;
+    client.set_write_timeout(Some(IDLE))?;
+    client.write_all(&Geometry::from(&meta).handshake(Some([3; 20]))?)?;
+    client.write_all(&INTERESTED[..1])?;
+    let mut peer = Connection::accept(
+        listener.accept()?.0,
+        &meta,
+        IDLE,
+        Scope::Loopback,
+        Some([4; 20]),
+        Some(Arc::default()),
+    )?;
+    let mut frame = [0; 1];
+    thread::scope(|scope| {
+        let rest = scope.spawn(|| {
+            thread::sleep(POLL_INTERVAL * 2);
+            client.write_all(&INTERESTED[1..])
+        });
+        assert!(matches!(
+            peer.receive_with_idle(&meta, &mut frame, |_| Ok(true))?,
+            Event::Interested
+        ));
+        rest.join().unwrap()
+    })?;
+    peer.frame_idle = POLL_INTERVAL * 2;
+    let idle = peer.receive_with_idle(&meta, &mut frame, |p| {
+        p.announce(0)?;
+        Ok(true)
+    });
+    assert!(matches!(idle, Err(e) if e.kind() == ErrorKind::TimedOut));
+    assert!(
+        Instant::now() < peer.deadline,
+        "wait continued until total timeout"
+    );
+    // A peer that sent only the prefix must not occupy a worker until
+    // the (much later) session deadline.
+    let deadline = peer.deadline;
+    client.write_all(&INTERESTED[..4])?;
+    let partial = peer.receive_with_idle(&meta, &mut frame, |_| Ok(true));
+    assert!(matches!(partial, Err(e) if e.kind() == ErrorKind::TimedOut));
+    assert_eq!(deadline, peer.deadline);
+    assert!(Instant::now() < deadline);
+    Ok(())
 }
 
 // Copy only the geometry needed to validate frames. No worker owns or borrows
@@ -237,7 +289,14 @@ pub(super) fn cancel(b: Block) -> Vec<u8> {
 }
 
 pub(super) fn have(index: u32) -> Vec<u8> {
-    frame(4, &[index], &[])
+    let mut message = Vec::with_capacity(9);
+    append_have(&mut message, index);
+    message
+}
+
+pub(super) fn append_have(out: &mut Vec<u8>, index: u32) {
+    out.extend_from_slice(&[0, 0, 0, 5, 4]);
+    out.extend_from_slice(&index.to_be_bytes());
 }
 
 impl Connection {
@@ -301,7 +360,7 @@ impl Connection {
             peer.write_all(&hello)?;
         }
         let mut remote = [0; 68];
-        peer.read_exact(&mut remote)?;
+        peer.before(Instant::now() + IDLE, |p| p.read_exact(&mut remote))?;
         check_handshake(&hello, &remote)?;
         if !outgoing {
             peer.write_all(&hello)?;
@@ -351,11 +410,21 @@ impl Connection {
         meta: &V1<'_>,
         buffer: &'a mut [u8],
     ) -> io::Result<Event<'a>> {
-        let Some(len) = self.frame_len()? else {
+        self.receive_with_idle(meta, buffer, |_| Ok(false))
+    }
+
+    // The callback sends pending announcements and returns true while
+    // more pieces may become available, even without an incoming request.
+    pub(super) fn receive_with_idle<'a>(
+        &mut self,
+        meta: &V1<'_>,
+        buffer: &'a mut [u8],
+        update: impl FnMut(&mut Self) -> io::Result<bool>,
+    ) -> io::Result<Event<'a>> {
+        let Some(len) = self.read_frame(buffer, update)? else {
             return Ok(Event::Closed);
         };
-        let frame = frame_slice(buffer, len)?;
-        self.read_exact(frame)?;
+        let frame = &buffer[..len];
         let event = Geometry::from(meta).decode(&mut self.first, frame)?;
         match &event {
             Event::Choke => self.choked = true,
@@ -369,19 +438,63 @@ impl Connection {
 
     // EOF between complete messages is a normal end for the serving side.
     // EOF inside a prefix or payload must propagate as UnexpectedEof.
-    fn frame_len(&mut self) -> io::Result<Option<usize>> {
+    fn read_frame(
+        &mut self,
+        buffer: &mut [u8],
+        mut update: impl FnMut(&mut Self) -> io::Result<bool>,
+    ) -> io::Result<Option<usize>> {
         let mut header = [0; 4];
+        let until = self.deadline.min(Instant::now() + self.frame_idle);
         loop {
-            match self.read_with_idle(&mut header, self.frame_idle) {
+            if Instant::now() >= until {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let polling = self.before(until, |peer| update(peer))?;
+            // Neither idle ticks nor outgoing HAVE messages reset a deadline.
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            let wait = if polling {
+                left.min(POLL_INTERVAL)
+            } else {
+                left
+            };
+            match self.read_with_idle(&mut header, wait) {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
-                    self.read_exact(&mut header[n..])?;
-                    return Ok(Some(u32::from_be_bytes(header) as usize));
+                    // One deadline for the rest of the prefix and payload.
+                    // Neither a partial read nor a tick can renew it.
+                    let end = Instant::now() + self.frame_idle.min(IDLE);
+                    return self.before(end, |peer| {
+                        peer.read_exact(&mut header[n..])?;
+                        let len = u32::from_be_bytes(header) as usize;
+                        peer.read_exact(frame_slice(buffer, len)?)?;
+                        Ok(Some(len))
+                    });
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e)
+                    if polling
+                        && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    fn before<T>(
+        &mut self,
+        end: Instant,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let session = self.deadline;
+        self.deadline = session.min(end);
+        let result = operation(self);
+        self.deadline = session;
+        result
     }
 
     fn read_with_idle(&mut self, buf: &mut [u8], idle: Duration) -> io::Result<usize> {

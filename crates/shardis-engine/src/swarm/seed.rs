@@ -3,15 +3,21 @@
 
 use std::{
     io,
-    net::TcpStream,
-    sync::{Arc, atomic::AtomicBool},
+    net::{SocketAddr, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use super::{FileIo, Layout, Part, Storage, V1, invalid};
+use super::{FileIo, Layout, Part, Progress, Storage, SwarmOptions, SwarmStats, V1, invalid};
 use crate::{
     network::Scope,
-    wire::{UploadEvent, codec::Connection},
+    wire::{
+        Availability, PieceLog, UploadEvent,
+        codec::{self, Connection},
+    },
 };
 
 // Protocol violations and damaged files can both be InvalidData. Preserve
@@ -33,13 +39,28 @@ pub(super) enum Source {
 /// Metadata and availability from a completed disk transfer or offline check.
 #[derive(Debug)]
 pub struct DiskVerified<'a> {
-    pub(super) meta: V1<'a>,
+    pub(super) upload: Uploader<'a>,
     pub(super) have: Vec<bool>,
     pub(super) layout: Source,
-    pub(super) scope: Scope,
-    pub(super) peer_id: Option<[u8; 20]>,
-    pub(super) upload_timeout: Duration,
-    pub(super) upload_stop: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug)]
+pub(super) struct Uploader<'a> {
+    meta: V1<'a>,
+    scope: Scope,
+    peer_id: Option<[u8; 20]>,
+    timeout: Duration,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+fn check_timeout(timeout: Duration) -> io::Result<()> {
+    if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid upload timeout",
+        ));
+    }
+    Ok(())
 }
 
 impl DiskVerified<'_> {
@@ -52,20 +73,15 @@ impl DiskVerified<'_> {
     /// Set the total time budget per incoming transfer (default 60 seconds).
     /// The shorter idle timeout still applies to every socket operation.
     pub fn with_upload_timeout(mut self, timeout: Duration) -> io::Result<Self> {
-        if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid upload timeout",
-            ));
-        }
-        self.upload_timeout = timeout;
+        check_timeout(timeout)?;
+        self.upload.timeout = timeout;
         Ok(self)
     }
 
     /// Interrupt network waits, including idle peers and partial handshakes.
     /// The caller still controls cancellation of disk and budget callbacks.
     pub fn with_upload_stop(mut self, stop: Arc<AtomicBool>) -> Self {
-        self.upload_stop = Some(stop);
+        self.upload.stop = Some(stop);
         self
     }
 
@@ -97,8 +113,9 @@ impl DiskVerified<'_> {
         let Source::Files(layout) = &self.layout else {
             return Err(source_error(invalid("expected a file-backed seed")));
         };
-        self.serve_checked(
+        self.upload.serve_checked(
             stream,
+            Availability::Fixed(&self.have),
             |offset, piece| {
                 let parts = open()?;
                 if parts
@@ -108,7 +125,7 @@ impl DiskVerified<'_> {
                 {
                     return Err(invalid("seed file layout changed"));
                 }
-                Storage::new(self.meta.length, parts)?.read(offset, piece)
+                Storage::new(self.upload.meta.length, parts)?.read(offset, piece)
             },
             reserve,
             |_| {},
@@ -145,19 +162,33 @@ impl DiskVerified<'_> {
             return Err(source_error(invalid("seed file layout changed")));
         }
         layout
-            .validate(self.meta.info_hash, self.meta.length, io)
+            .validate(self.upload.meta.info_hash, self.upload.meta.length, io)
             .map_err(source_error)?;
-        self.serve_checked(
+        self.upload.serve_checked(
             stream,
+            Availability::Fixed(&self.have),
             |offset, piece| layout.read(io, offset, piece),
             reserve,
             observe,
         )
     }
+}
+
+impl<'a> Uploader<'a> {
+    pub(super) fn new(meta: V1<'a>, options: &SwarmOptions) -> Self {
+        Self {
+            meta,
+            scope: options.network.scope,
+            peer_id: options.network.peer_id,
+            timeout: codec::TRANSFER_LIMIT,
+            stop: None,
+        }
+    }
 
     fn serve_checked(
         &self,
         stream: TcpStream,
+        availability: Availability<'_>,
         mut load: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
         observe: impl FnMut(UploadEvent),
@@ -167,14 +198,18 @@ impl DiskVerified<'_> {
         let peer = Connection::accept(
             stream,
             &self.meta,
-            self.upload_timeout,
+            self.timeout,
             self.scope,
             self.peer_id,
-            self.upload_stop.clone(),
+            self.stop.clone(),
         )?;
-        self.meta.serve(peer, &self.have, observe, |peer, block| {
+        self.meta.serve(peer, availability, observe, |peer, block| {
             if cached != Some(block.index) {
-                piece.resize(self.meta.piece_len(block.index)? as usize, 0);
+                let size = self.meta.piece_len(block.index)? as usize;
+                // Going from a short final piece to a full one must not
+                // double a nearly full buffer for every incoming connection.
+                piece.reserve_exact(size.saturating_sub(piece.len()));
+                piece.resize(size, 0);
                 load(self.meta.piece_offset(block.index), &mut piece).map_err(source_error)?;
                 if !self.meta.matches(block.index, &piece) {
                     return Err(source_error(invalid("seed piece checksum mismatch")));
@@ -185,6 +220,94 @@ impl DiskVerified<'_> {
             reserve(block.len)?;
             peer.send_block(block, &piece[begin..begin + block.len as usize])
         })
+    }
+}
+
+/// A single download and its concurrent incoming connections. The same
+/// storage, file selection and cancellation flag apply to all connections.
+/// An explicitly configured peer id is shared across handshakes. Without it
+/// each connection generates its own id. The host must serialize file access
+/// with finalization and close.
+/// A new run always needs a new session and a fresh disk check.
+pub struct LiveStorage<'a, 's> {
+    upload: Uploader<'a>,
+    layout: &'s Layout,
+    io: &'s (dyn FileIo + Sync),
+    options: &'s SwarmOptions,
+    started: AtomicBool,
+    pieces: PieceLog,
+}
+
+impl<'a, 's> LiveStorage<'a, 's> {
+    pub fn new(
+        meta: V1<'a>,
+        layout: &'s Layout,
+        io: &'s (dyn FileIo + Sync),
+        options: &'s SwarmOptions,
+        upload_timeout: Duration,
+    ) -> io::Result<Self> {
+        check_timeout(upload_timeout)?;
+        layout.validate(meta.info_hash, meta.length, io)?;
+        let mut upload = Uploader::new(meta, options);
+        upload.stop = Some(options.stop.clone());
+        upload.timeout = upload_timeout;
+        Ok(Self {
+            upload,
+            layout,
+            io,
+            options,
+            started: AtomicBool::new(false),
+            pieces: PieceLog::default(),
+        })
+    }
+
+    /// Check and fetch selected pieces exactly once. Failure interrupts all
+    /// incoming transfers through the shared stop flag. A successful call
+    /// leaves the verified data available to existing and future peers.
+    pub fn download(
+        &self,
+        peers: &[SocketAddr],
+        report: impl FnMut(&Progress),
+    ) -> io::Result<SwarmStats> {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let result = self.upload.meta.host_transfer(
+            Some(peers),
+            self.layout,
+            self.io,
+            self.options,
+            Some(&self.pieces),
+            report,
+        );
+        if result.is_err() {
+            self.options.stop.store(true, Ordering::Release);
+        }
+        self.pieces.finish();
+        result.map(|done| done.stats)
+    }
+
+    /// Report verified pieces as they become available. Every new piece
+    /// copy is checked again before reserving any upload bandwidth.
+    /// Use [`DiskVerified::is_source_error`] to distinguish damaged or
+    /// inaccessible data from an individual peer's disconnection.
+    pub fn serve(
+        &self,
+        stream: TcpStream,
+        reserve: impl FnMut(u32) -> io::Result<()>,
+        observe: impl FnMut(UploadEvent),
+    ) -> io::Result<u64> {
+        let meta = self.upload.meta;
+        self.layout
+            .validate(meta.info_hash, meta.length, self.io)
+            .map_err(source_error)?;
+        self.upload.serve_checked(
+            stream,
+            Availability::Live(&self.pieces),
+            |offset, piece| self.layout.read(self.io, offset, piece),
+            reserve,
+            observe,
+        )
     }
 }
 

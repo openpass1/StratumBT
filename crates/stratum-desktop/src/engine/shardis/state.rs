@@ -77,6 +77,9 @@ struct Latest {
 pub(super) struct State {
     pub stop: Arc<AtomicBool>,
     pub started: AtomicBool,
+    // At completion the scheduler must authorize seeding again, after
+    // closing writers and applying the user's seed-after-completion option.
+    awaiting_seed: AtomicBool,
     pub downloaded: AtomicU64,
     pub uploaded: AtomicU64,
     pub left: AtomicU64,
@@ -96,6 +99,7 @@ impl State {
         Self {
             stop: Arc::default(),
             started: false.into(),
+            awaiting_seed: false.into(),
             downloaded: 0.into(),
             uploaded: 0.into(),
             left: length.into(),
@@ -133,7 +137,9 @@ impl State {
         self.stop.load(Ordering::Acquire)
     }
     pub fn fail(&self, message: String) {
-        self.latest.lock().unwrap().error = Some(message);
+        // Source validation can fail in an upload worker. Preserve that
+        // cause when the cancelled download subsequently reports Interrupted.
+        self.latest.lock().unwrap().error.get_or_insert(message);
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
         let mut last = self.latest.lock().unwrap();
@@ -199,9 +205,16 @@ impl State {
         last.stats.finished = finished;
         last.stats.phase = phase;
     }
+    pub fn await_seed_permission(&self) {
+        // Serialize the transition with the last budget reservation. Blocks
+        // reserved before this boundary may already be in flight.
+        let _budget = self.limits.up.lock().unwrap();
+        self.awaiting_seed.store(true, Ordering::Release);
+    }
     pub fn resume(&self) {
         let mut last = self.latest.lock().unwrap();
         last.stats.phase = Phase::Live;
+        self.awaiting_seed.store(false, Ordering::Release);
         self.started.store(true, Ordering::Release);
     }
     pub fn progress(&self, p: &Progress) {
@@ -264,19 +277,24 @@ impl State {
     }
     pub fn reserve(&self, bytes: u32) -> io::Result<()> {
         loop {
-            if self.stopped() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let mut up = self.limits.up.lock().unwrap();
-            let wait = up.wait();
-            if wait.is_zero() {
-                up.charge(bytes);
-                break;
-            }
-            drop(up);
+            let wait = {
+                let mut up = self.limits.up.lock().unwrap();
+                if self.stopped() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if self.awaiting_seed.load(Ordering::Acquire) {
+                    Duration::from_millis(20)
+                } else {
+                    let wait = up.wait();
+                    if wait.is_zero() {
+                        up.charge(bytes);
+                        return Ok(());
+                    }
+                    wait
+                }
+            };
             thread::sleep(wait.min(Duration::from_millis(20)));
         }
-        Ok(())
     }
     pub fn sent(&self, addr: SocketAddr, bytes: u32) {
         self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
