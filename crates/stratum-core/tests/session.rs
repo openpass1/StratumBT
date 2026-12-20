@@ -2,8 +2,8 @@ use std::{num::NonZeroU32, process::Command};
 
 use rusqlite::Connection;
 use stratum_core::{
-    Direction, Effect, Error, Input::*, Queue, Report::*, Settings, Status, Theme, Torrent,
-    Transfer, UpdateChannel,
+    Direction, Effect, EngineKind, Error, Input::*, Queue, Report::*, Settings, Status, Theme,
+    Torrent, Transfer, UpdateChannel, UploadLimit,
 };
 
 fn add(key: &str) -> stratum_core::Input {
@@ -23,9 +23,10 @@ fn restores_five_tasks_with_priority_selection_stops_preferences_and_fresh_runs(
     let path = dir.path().join("Очередь.sqlite");
     let mut q = Queue::open(&path).unwrap();
     let mut prefs = Settings {
+        engine: EngineKind::Rqbit,
         default_directory: Some("D:/Загрузки".into()),
         download_kib_per_sec: NonZeroU32::new(2048),
-        upload_kib_per_sec: NonZeroU32::new(120),
+        upload: UploadLimit::Mbps(NonZeroU32::new(120).unwrap()),
         theme: Theme::Dark,
         columns: [true, false, true, false, true, false, true, true, true],
         update_channel: UpdateChannel::PreRelease,
@@ -74,6 +75,95 @@ fn restores_five_tasks_with_priority_selection_stops_preferences_and_fresh_runs(
     drop(q);
     let q = Queue::open(path).unwrap();
     assert_eq!(order(&q), ["c", "b", "d", "e"]);
+}
+
+#[test]
+fn new_profiles_use_libtorrent_and_auto_with_decimal_megabits() {
+    let dir = tempfile::tempdir().unwrap();
+    let q = Queue::open(dir.path().join("rates.sqlite")).unwrap();
+    assert_eq!(q.settings().engine, EngineKind::Libtorrent);
+    let auto = q.settings().upload;
+    assert_eq!(auto, UploadLimit::Auto);
+    assert_eq!(auto.bytes_per_second(false), NonZeroU32::new(1_250_000));
+    assert_eq!(auto.bytes_per_second(true), NonZeroU32::new(6_250_000));
+    for ssd in [true, false] {
+        let custom = UploadLimit::Mbps(NonZeroU32::new(100).unwrap());
+        assert_eq!(custom.bytes_per_second(ssd), NonZeroU32::new(12_500_000));
+        assert_eq!(UploadLimit::Unlimited.bytes_per_second(ssd), None);
+    }
+}
+
+#[test]
+fn old_profile_limits_survive_changes_without_unit_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.sqlite");
+    drop(Queue::open(&path).unwrap());
+    for (json, expected) in [
+        (r#"{}"#, UploadLimit::Auto),
+        (r#"{"upload_kib_per_sec":null}"#, UploadLimit::Unlimited),
+        (
+            r#"{"upload_kib_per_sec":37}"#,
+            UploadLimit::LegacyKib(NonZeroU32::new(37).unwrap()),
+        ),
+    ] {
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE profile SET settings = ?1", [json])
+            .unwrap();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(q.settings().engine, EngineKind::Libtorrent);
+        assert_eq!(q.settings().upload, expected);
+        let mut settings = q.settings().clone();
+        settings.engine = EngineKind::Rqbit;
+        q.apply(0, Configure(settings.clone())).unwrap();
+        drop(q);
+        let saved: String = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT settings FROM profile", [], |row| row.get(0))
+            .unwrap();
+        assert!(!saved.contains("upload_kib_per_sec"));
+        let restored = Queue::open(&path).unwrap();
+        assert_eq!(restored.settings(), &settings);
+        if matches!(expected, UploadLimit::LegacyKib(_)) {
+            assert_eq!(
+                restored.settings().upload.bytes_per_second(true),
+                NonZeroU32::new(37 * 1024)
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_limits_are_rejected_and_legacy_rates_cannot_overflow() {
+    for invalid in [
+        r#"{"engine":"Unknown"}"#,
+        r#"{"upload_kib_per_sec":0}"#,
+        r#"{"upload":{"Mbps":0}}"#,
+        r#"{"upload":"Auto","upload_kib_per_sec":null}"#,
+    ] {
+        assert!(serde_json::from_str::<Settings>(invalid).is_err());
+    }
+    let legacy: Settings = serde_json::from_str(r#"{"upload_kib_per_sec":4294967295}"#).unwrap();
+    assert_eq!(legacy.upload, UploadLimit::LegacyKib(NonZeroU32::MAX));
+    assert_eq!(
+        legacy.upload.bytes_per_second(false),
+        NonZeroU32::new(i32::MAX as u32)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut q = Queue::open(dir.path().join("limits.sqlite")).unwrap();
+    let mut prefs = Settings {
+        upload: UploadLimit::Mbps(NonZeroU32::new(UploadLimit::MAX_MBPS).unwrap()),
+        ..Settings::default()
+    };
+    q.apply(0, Configure(prefs.clone())).unwrap();
+    let saved = q.settings().clone();
+    prefs.upload = UploadLimit::Mbps(NonZeroU32::new(UploadLimit::MAX_MBPS + 1).unwrap());
+    assert!(matches!(
+        q.apply(0, Configure(prefs)),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(q.settings(), &saved);
 }
 
 #[test]

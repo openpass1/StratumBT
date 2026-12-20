@@ -79,6 +79,9 @@ fn desktop_views() -> Result<()> {
     prefs.card = true;
     prefs.motion = false;
     app.set_prefs(prefs.clone());
+    app.set_active_upload(view::upload_label(
+        stratum_core::UploadLimit::Auto.bytes_per_second(false),
+    ));
     app.set_version(update::VERSION.into());
     app.set_counts(view::model(vec![0; 6]));
     app.set_space("186 ГБ".into());
@@ -193,6 +196,25 @@ fn desktop_views() -> Result<()> {
     click(&app, 65., 41.);
     assert_eq!(app.get_modal(), 7);
     capture(&app, "about")?;
+    click(&app, 620., 520.);
+    assert_eq!(app.get_modal(), 10);
+    assert_eq!(
+        app.get_licenses().as_str(),
+        include_str!("../../../THIRD_PARTY.txt")
+    );
+    capture(&app, "licenses")?;
+    let top = app.window().take_snapshot()?;
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(575., 305.),
+            delta_x: 0.,
+            delta_y: -250.,
+        });
+    i_slint_backend_testing::testing_backend::mock_elapsed_time(350);
+    capture(&app, "licenses-scrolled")?;
+    assert!(top.as_bytes() != app.window().take_snapshot()?.as_bytes());
+    click(&app, 911., 600.);
+    assert_eq!(app.get_modal(), 7);
     app.invoke_cancel();
     right(&app, 353., 198.);
     assert_eq!(app.get_menu(), 1);
@@ -281,7 +303,7 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_modal(), 4);
     assert_eq!(app.get_draft().limit, 1);
     capture(&app, "settings")?;
-    app.invoke_cancel();
+    network_controls(&app, &mut rx)?;
     prefs.theme = 2;
     app.set_prefs(prefs);
     app.window().set_size(LogicalSize::new(982., 650.));
@@ -345,6 +367,109 @@ fn desktop_views() -> Result<()> {
     click(&app, 280., 198.);
     assert!(matches!(actions.try_recv(),Ok((name,key)) if name=="folder" && key=="1"));
     app.hide()?;
+    Ok(())
+}
+
+fn network_controls(
+    app: &App,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+) -> Result<()> {
+    click(app, 690., 210.);
+    assert_eq!(app.get_draft().upload_mode, UploadMode::Auto);
+    assert!(!app.get_draft().rqbit);
+    capture(app, "network-auto")?;
+    app.window().set_size(LogicalSize::new(930., 600.));
+    capture(app, "network-compact")?;
+    click(app, 675., 193.);
+    assert!(app.get_draft().rqbit);
+    assert!(!app.get_running_rqbit());
+    click(app, 460., 367.);
+    assert_eq!(app.get_draft().upload_mode, UploadMode::Manual);
+    // A worker update must leave the unsaved choices alone.
+    app.set_active_upload("50 Мбит/с".into());
+    click(app, 691., 412.);
+    assert_eq!(app.get_draft().upload_mbps, 11);
+    capture(app, "network-manual")?;
+    click(app, 650., 367.);
+    assert_eq!(app.get_draft().upload_mode, UploadMode::Unlimited);
+    click(app, 462., 367.);
+    assert_eq!(app.get_draft().upload_mbps, 11);
+    click(app, 650., 367.);
+    click(app, 677., 520.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Save(p)) if p.rqbit
+        && p.upload_mode == UploadMode::Unlimited && p.download == 0));
+    app.invoke_cancel();
+    assert!(!app.get_prefs().rqbit);
+
+    let mut previous = app.get_prefs();
+    previous.upload_mode = UploadMode::Legacy;
+    previous.legacy_kib = "17".into();
+    previous.theme = 2;
+    app.set_prefs(previous);
+    app.set_active_upload("17 КиБ/с".into());
+    app.invoke_show_settings();
+    click(app, 535., 128.);
+    capture(app, "network-legacy")?;
+    click(app, 390., 368.);
+    assert_eq!(app.get_draft().upload_mode, UploadMode::Manual);
+    click(app, 669., 368.);
+    assert_eq!(app.get_draft().upload_mode, UploadMode::Legacy);
+    assert_eq!(app.get_draft().legacy_kib.as_str(), "17");
+    app.invoke_cancel();
+    Ok(())
+}
+
+#[test]
+fn network_preferences_roundtrip() -> Result<()> {
+    use std::num::NonZeroU32;
+    use stratum_core::{EngineKind, Settings, UploadLimit};
+
+    let home = tempfile::tempdir()?;
+    let folder = Some(home.path().to_string_lossy().into_owned());
+    let nonzero = |v| NonZeroU32::new(v).unwrap();
+    for engine in [EngineKind::Libtorrent, EngineKind::Rqbit] {
+        for upload in [
+            UploadLimit::Auto,
+            UploadLimit::Unlimited,
+            UploadLimit::Mbps(nonzero(100)),
+            UploadLimit::Mbps(nonzero(UploadLimit::MAX_MBPS)),
+            UploadLimit::LegacyKib(nonzero(17)),
+            UploadLimit::LegacyKib(nonzero(u32::MAX)),
+        ] {
+            for download_kib_per_sec in [None, NonZeroU32::new(16), NonZeroU32::new(1000)] {
+                let settings = Settings {
+                    default_directory: folder.clone(),
+                    engine,
+                    upload,
+                    download_kib_per_sec,
+                    ..Default::default()
+                };
+                assert_eq!(view::settings(view::prefs(&settings))?, settings);
+            }
+        }
+    }
+
+    let mut draft = view::prefs(&Settings {
+        default_directory: folder,
+        ..Default::default()
+    });
+    draft.upload_mode = UploadMode::Manual;
+    for bad in [-1, 0, UploadLimit::MAX_MBPS as i32 + 1] {
+        draft.upload_mbps = bad;
+        assert!(view::settings(draft.clone()).is_err());
+    }
+    draft.upload_mode = UploadMode::Unlimited;
+    draft.download = 15;
+    assert!(view::settings(draft).is_err());
+
+    for (rate, expected) in [
+        (UploadLimit::Auto.bytes_per_second(false), "10 Мбит/с"),
+        (UploadLimit::Auto.bytes_per_second(true), "50 Мбит/с"),
+        (NonZeroU32::new(17 * 1024), "17 КиБ/с"),
+        (None, "без ограничений"),
+    ] {
+        assert_eq!(view::upload_label(rate).as_str(), expected);
+    }
     Ok(())
 }
 

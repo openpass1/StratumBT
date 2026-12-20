@@ -1,11 +1,10 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use librqbit::{DhtSessionConfig, ListenerOptions, Session, SessionOptions};
 use shardis::{
     engine::Engine,
     files::Plan,
-    metainfo::{self, Preview, Source},
+    metainfo::{Preview, Source},
     update::{self, Update},
 };
 use slint::Weak;
@@ -235,11 +234,7 @@ impl Worker {
                 self.replacement = None;
                 self.pending = None;
                 self.previews = JoinSet::new();
-                self.previews.spawn(metainfo::inspect(
-                    self.engine.session.clone(),
-                    source,
-                    vec![],
-                ));
+                self.previews.spawn(self.engine.preview(source));
             }
             Command::Cancel => {
                 self.replacement = None;
@@ -382,17 +377,7 @@ impl Worker {
 
 pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Command>) -> Exit {
     let queue = Queue::open(profile.join("queue.sqlite"))?;
-    let options = SessionOptions {
-        listen: Some(ListenerOptions::default()),
-        dht: Some(DhtSessionConfig {
-            persistence: None,
-            ..Default::default()
-        }),
-        client_name_and_version: Some(format!("Shardis {}", update::VERSION)),
-        ..Default::default()
-    };
-    let session = Session::new_with_opts(profile.clone(), options).await?;
-    let mut engine = Engine::new(queue, session.clone(), profile.join("torrents"));
+    let mut engine = Engine::open(queue, &profile).await?;
     if engine.queue.settings().default_directory.is_none() {
         let folder = dirs::download_dir()
             .or_else(|| dirs::home_dir().map(|dir| dir.join("Downloads")))
@@ -414,6 +399,7 @@ pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Comman
         downloads: JoinSet::new(),
     };
     let result = worker.run(rx).await;
-    session.stop().await;
+    worker.previews.shutdown().await;
+    worker.engine.shutdown().await?;
     result
 }

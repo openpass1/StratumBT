@@ -20,6 +20,57 @@ pub enum UpdateChannel {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineKind {
+    #[default]
+    Libtorrent,
+    Rqbit,
+}
+
+/// One aggregate budget for all uploading torrents in a session. Keep the
+/// original unit for migrated profiles to avoid rounding small rates to zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UploadLimit {
+    #[default]
+    Auto,
+    Unlimited,
+    Mbps(NonZeroU32),
+    LegacyKib(NonZeroU32),
+}
+
+impl UploadLimit {
+    const BYTES_PER_MEGABIT: u32 = 1_000_000 / 8;
+    pub const MAX_MBPS: u32 = i32::MAX as u32 / Self::BYTES_PER_MEGABIT;
+
+    /// Unknown or mixed media use the conservative budget. Libtorrent expects
+    /// a signed 32-bit rate in bytes/s. Never let a large legacy value wrap.
+    pub fn bytes_per_second(self, all_ssd: bool) -> Option<NonZeroU32> {
+        let bytes = match self {
+            Self::Auto => (if all_ssd { 50 } else { 10 }) * Self::BYTES_PER_MEGABIT,
+            Self::Unlimited => return None,
+            Self::Mbps(rate) => rate.get().saturating_mul(Self::BYTES_PER_MEGABIT),
+            Self::LegacyKib(rate) => rate.get().saturating_mul(1024),
+        };
+        NonZeroU32::new(bytes.min(i32::MAX as u32))
+    }
+
+    fn from_profile<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Current(UploadLimit),
+            Legacy(Option<NonZeroU32>),
+        }
+        Ok(match Stored::deserialize(input)? {
+            Stored::Current(limit) => limit,
+            Stored::Legacy(Some(rate)) => Self::LegacyKib(rate),
+            // Explicit null used to mean unlimited. An absent field still
+            // falls through to Settings::default and selects Auto.
+            Stored::Legacy(None) => Self::Unlimited,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Palette {
     #[default]
     Ocean,
@@ -32,11 +83,12 @@ pub enum Palette {
 // Size, progress, state, down, up, ETA, seeds, peers, downloaded.
 pub const DEFAULT_COLUMNS: [bool; 9] = [true, true, true, true, true, true, true, true, false];
 
-/// Concurrency and rate limits use `None` for unlimited. Timeouts are positive,
-/// even while smart queueing is disabled.
+/// Concurrency and download limits use `None` for unlimited. Timeouts are
+/// positive, even while smart queueing is disabled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub engine: EngineKind,
     pub max_downloads: Option<NonZeroU32>,
     pub smart_queue: bool,
     pub idle_secs: NonZeroU32,
@@ -44,7 +96,11 @@ pub struct Settings {
     pub auto_start: bool,
     pub seed_after_completion: bool,
     pub download_kib_per_sec: Option<NonZeroU32>,
-    pub upload_kib_per_sec: Option<NonZeroU32>,
+    #[serde(
+        alias = "upload_kib_per_sec",
+        deserialize_with = "UploadLimit::from_profile"
+    )]
+    pub upload: UploadLimit,
     pub default_directory: Option<String>,
     /// None preserves the initial single-file / folder default.
     pub create_subfolder: Option<bool>,
@@ -62,6 +118,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            engine: EngineKind::default(),
             max_downloads: NonZeroU32::new(1),
             smart_queue: true,
             idle_secs: NonZeroU32::new(120).unwrap(),
@@ -69,7 +126,7 @@ impl Default for Settings {
             auto_start: true,
             seed_after_completion: true,
             download_kib_per_sec: None,
-            upload_kib_per_sec: None,
+            upload: UploadLimit::default(),
             default_directory: None,
             create_subfolder: None,
             theme: Theme::System,
@@ -91,6 +148,9 @@ fn blank(value: &str) -> bool {
 
 impl Settings {
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        if matches!(self.upload, UploadLimit::Mbps(n) if n.get() > UploadLimit::MAX_MBPS) {
+            return Err(Error::Invalid("upload rate exceeds the engine limit"));
+        }
         if self.default_directory.as_deref().is_some_and(blank) {
             return Err(Error::Invalid("empty or invalid default directory"));
         }

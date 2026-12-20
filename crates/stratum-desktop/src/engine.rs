@@ -1,3 +1,6 @@
+mod backend;
+use backend::{Backend, Running};
+pub use backend::{Peer, Phase, Snapshot};
 mod integrity;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -9,11 +12,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session,
-    TorrentStatsState as State,
-};
-use stratum_core::{Effect, Input, Queue, Report, RunId, Settings, Status, Torrent, Transfer};
+use librqbit::{ManagedTorrent, Session};
+use stratum_core::{Effect, EngineKind, Input, Queue, Report, RunId, Status, Torrent, Transfer};
 
 use crate::{
     files::{self, Plan},
@@ -31,14 +31,24 @@ fn bps(rate: Option<NonZeroU32>) -> Option<NonZeroU32> {
     rate.and_then(|n| NonZeroU32::new(n.get().saturating_mul(1024)))
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Limits {
+    download: Option<NonZeroU32>,
+    upload: Option<NonZeroU32>,
+}
+
 struct Active {
-    handle: Arc<ManagedTorrent>,
+    handle: Running,
+    latest: Option<Snapshot>,
+    ssd: bool,
     handles: crate::handles::Handles,
 }
 
 pub struct Engine {
     pub queue: Queue,
-    pub session: Arc<Session>,
+    backend: Backend,
+    limits: Option<Limits>,
+    default_ssd: bool,
     pub meta: HashMap<String, Arc<Meta>>,
     active: HashMap<RunId, Active>,
     integrity: integrity::Integrity,
@@ -50,7 +60,20 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Choose a single owner at startup. A preference edit only takes effect
+    /// after closing the previous session and rechecking the files on disk.
+    pub async fn open(queue: Queue, profile: &Path) -> Result<Self> {
+        let backend = Backend::open(queue.settings().engine, profile, false).await?;
+        Self::with_backend(queue, backend, profile.join("torrents"))
+    }
+
+    /// Inject an existing librqbit session for local test swarms.
     pub fn new(queue: Queue, session: Arc<Session>, cache: PathBuf) -> Self {
+        Self::with_backend(queue, Backend::Rqbit(session), cache)
+            .expect("librqbit rate setters are infallible")
+    }
+
+    fn with_backend(queue: Queue, backend: Backend, cache: PathBuf) -> Result<Self> {
         let meta = queue
             .entries()
             .iter()
@@ -60,9 +83,11 @@ impl Engine {
                 Some((m.key.clone(), Arc::new(m)))
             })
             .collect();
-        let engine = Self {
+        let mut engine = Self {
+            default_ssd: Self::default_ssd(&queue),
             queue,
-            session,
+            backend,
+            limits: None,
             cache,
             meta,
             active: HashMap::new(),
@@ -72,17 +97,99 @@ impl Engine {
             pending: VecDeque::new(),
             log: VecDeque::new(),
         };
-        engine.limits(engine.queue.settings());
-        engine
+        engine.sync_limits()?;
+        Ok(engine)
     }
 
-    fn limits(&self, s: &Settings) {
-        self.session
-            .ratelimits
-            .set_download_bps(bps(s.download_kib_per_sec));
-        self.session
-            .ratelimits
-            .set_upload_bps(bps(s.upload_kib_per_sec));
+    pub fn running_engine(&self) -> EngineKind {
+        match self.backend {
+            Backend::Rqbit(_) => EngineKind::Rqbit,
+            Backend::Libtorrent(_) => EngineKind::Libtorrent,
+        }
+    }
+
+    fn default_ssd(queue: &Queue) -> bool {
+        queue
+            .settings()
+            .default_directory
+            .as_deref()
+            .is_some_and(|path| crate::drive::is_ssd(Path::new(path)))
+    }
+
+    pub fn upload_limit_bps(&self) -> Option<NonZeroU32> {
+        self.limits.and_then(|l| l.upload)
+    }
+
+    fn sync_limits(&mut self) -> Result<()> {
+        // Both uploads from incomplete files and seeds consume the same
+        // session budget. Prefer the slowest active volume in automatic mode.
+        let all_ssd = if self.active.is_empty() {
+            self.default_ssd
+        } else {
+            self.active.values().all(|a| a.ssd)
+        };
+        let settings = self.queue.settings();
+        let limits = Limits {
+            download: bps(settings.download_kib_per_sec),
+            upload: settings.upload.bytes_per_second(all_ssd),
+        };
+        if self.limits != Some(limits) {
+            self.backend.limits(limits.download, limits.upload)?;
+            self.limits = Some(limits);
+        }
+        Ok(())
+    }
+
+    pub fn preview(
+        &self,
+        source: crate::metainfo::Source,
+    ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
+        let session = match &self.backend {
+            Backend::Rqbit(s) => Some(s.clone()),
+            Backend::Libtorrent(_) => None,
+        };
+        let cache = self.cache.clone();
+        async move {
+            use crate::metainfo::{Source, inspect, inspect_file};
+            let native = session.is_none();
+            let preview = match source {
+                Source::File(path) => inspect_file(&path)?,
+                Source::Magnet(_) => {
+                    if let Some(session) = session {
+                        return inspect(session, source, vec![]).await;
+                    }
+                    // Only metadata discovery for BTIH magnets uses list_only.
+                    // No rqbit transfer is started in libtorrent mode.
+                    let resolver = backend::rqbit_session(&cache, true).await?;
+                    let result = inspect(resolver.clone(), source, vec![]).await;
+                    resolver.stop().await;
+                    result?
+                }
+            };
+            if native {
+                // Require agreement before any path can be reserved. The
+                // backend repeats the check on every start from saved data.
+                shardis_libtorrent::validate(
+                    &preview.bytes,
+                    &preview.meta.key,
+                    preview.meta.files.iter().map(|f| (f.id, f.size)).collect(),
+                )
+                .context("Для libtorrent нужен публичный торрент v1 без гибридной разметки")?;
+            }
+            Ok(preview)
+        }
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        // Preserve the saved queue intent across process restarts.
+        let runs: Vec<_> = self.active.keys().copied().collect();
+        for run in runs {
+            self.release(run).await?;
+        }
+        if let Backend::Rqbit(s) = &self.backend {
+            s.stop().await;
+        }
+        Ok(())
     }
 
     pub fn record(&mut self, message: String) {
@@ -146,6 +253,7 @@ impl Engine {
             },
         )?;
         reserved.committed = true;
+        self.default_ssd = Self::default_ssd(&self.queue);
         self.meta.insert(key.clone(), preview.meta.clone());
         self.peers.insert(key.clone(), preview.peers.clone());
         self.effects(effects).await?;
@@ -183,7 +291,30 @@ impl Engine {
     }
 
     pub fn handle(&self, run: RunId) -> Option<&Arc<ManagedTorrent>> {
-        self.active.get(&run).map(|a| &a.handle)
+        match &self.active.get(&run)?.handle {
+            Running::Rqbit(_, h) => Some(h),
+            Running::Libtorrent(_) => None,
+        }
+    }
+
+    pub fn snapshot(&self, run: RunId) -> Option<&Snapshot> {
+        self.active.get(&run)?.latest.as_ref()
+    }
+
+    pub fn pieces(&self, run: RunId) -> Result<Vec<bool>> {
+        self.active
+            .get(&run)
+            .context("Передача остановлена")?
+            .handle
+            .pieces()
+    }
+
+    pub fn connected_peers(&self, run: RunId) -> Result<Vec<Peer>> {
+        self.active
+            .get(&run)
+            .context("Передача остановлена")?
+            .handle
+            .peers()
     }
 
     async fn start(&mut self, t: &Torrent, repair: Option<u32>) -> Result<Active> {
@@ -201,35 +332,25 @@ impl Engine {
         } else {
             t
         };
-        let folder = t.directory.as_deref().context("Не указана папка")?;
-        let (storage_factory, handles) = files::before_start(t, &meta)?;
+        let ssd = crate::drive::is_ssd(files::output(t)?);
+        let peers = self
+            .peers
+            .get(&t.key)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let (handle, handles) = self.backend.start(t, &meta, bytes, peers).await?;
         self.meta.insert(t.key.clone(), Arc::new(meta));
-        let options = AddTorrentOptions {
-            // Gate network activity on the result of the local recheck.
-            paused: true,
-            overwrite: true,
-            storage_factory: Some(storage_factory),
-            output_folder: Some(folder.to_owned()),
-            only_files: (!t.files.is_empty())
-                .then(|| t.files.iter().map(|&id| id as usize).collect()),
-            initial_peers: self.peers.get(&t.key).cloned(),
-            ..Default::default()
-        };
-        match self
-            .session
-            .add_torrent(AddTorrent::from_bytes(bytes), Some(options))
-            .await?
-        {
-            AddTorrentResponse::Added(_, handle) => Ok(Active { handle, handles }),
-            _ => anyhow::bail!("Движок уже обслуживает этот торрент"),
-        }
+        Ok(Active {
+            handle,
+            handles,
+            latest: None,
+            ssd,
+        })
     }
 
     async fn release(&mut self, run: RunId) -> Result<()> {
         if let Some(active) = self.active.get(&run) {
-            self.session
-                .delete(active.handle.id().into(), false)
-                .await?;
+            active.handle.stop().await?;
             active.handles.close();
             self.active.remove(&run);
         }
@@ -241,7 +362,9 @@ impl Engine {
     pub async fn apply(&mut self, input: Input) -> Result<()> {
         self.drain().await?;
         self.integrity.before_command(&input).await?;
-        let configure = matches!(input, Input::Configure(_));
+        let changed_folder = matches!(&input, Input::Configure(s)
+            if s.default_directory != self.queue.settings().default_directory)
+            || matches!(&input, Input::AddAt { .. });
         let forgotten = if let Input::Forget(key) = &input {
             self.queue
                 .entries()
@@ -253,8 +376,8 @@ impl Engine {
             None
         };
         let effects = self.queue.apply(now(), input)?;
-        if configure {
-            self.limits(self.queue.settings());
+        if changed_folder {
+            self.default_ssd = Self::default_ssd(&self.queue);
         }
         if let Some(t) = forgotten {
             let meta = self.meta.remove(&t.key);
@@ -318,7 +441,7 @@ impl Engine {
                 }
             }
         }
-        Ok(())
+        self.sync_limits()
     }
 
     pub fn totals(&self, key: &str) -> crate::swarm::Totals {
@@ -331,7 +454,7 @@ impl Engine {
         self.poll_integrity().await?;
         let runs: Vec<_> = self.active.keys().copied().collect();
         for run in runs {
-            let Some(active) = self.active.get(&run) else {
+            let Some(active) = self.active.get_mut(&run) else {
                 continue;
             };
             let Some(entry) = self
@@ -342,17 +465,27 @@ impl Engine {
             else {
                 continue;
             };
-            let handle = &active.handle;
-            let stats = handle.stats();
-            active
-                .handles
-                .finish_verified(stats.finished, &stats.file_progress);
+            let stats = active.handle.snapshot().and_then(|s| {
+                if s.phase != Phase::Checking {
+                    active
+                        .handles
+                        .finish_verified(s.finished, &s.file_progress)?;
+                }
+                Ok(s)
+            });
+            let stats = match stats {
+                Ok(stats) => active.latest.insert(stats),
+                Err(err) => {
+                    self.release(run).await?;
+                    self.pending
+                        .push_back(Input::Report(run, Report::Failed(format!("{err:#}"))));
+                    self.drain().await?;
+                    continue;
+                }
+            };
             // Piece totals can include bytes from adjacent, skipped files.
             let repair = entry.repair_file();
-            if repair.is_some()
-                && stats.finished
-                && matches!(stats.state, State::Paused | State::Live)
-            {
+            if repair.is_some() && stats.finished && stats.phase != Phase::Checking {
                 let key = entry.torrent().key.clone();
                 self.begin_check(key, self.queue.settings().seed_after_completion)
                     .await?;
@@ -371,33 +504,30 @@ impl Engine {
                     .filter_map(|&id| stats.file_progress.get(id as usize))
                     .sum()
             };
-            let report = match stats.state {
+            let report = match stats.phase {
                 _ if entry.status() == Status::Stopping => Report::Stopped,
-                State::Initializing { .. } => Report::Checking,
-                State::Error => {
-                    Report::Failed(stats.error.unwrap_or_else(|| "Ошибка движка".into()))
-                }
-                State::Paused if entry.complete() && !stats.finished => {
+                Phase::Checking => Report::Checking,
+                Phase::Ready if entry.complete() && !stats.finished => {
                     Report::VerifiedIncomplete { downloaded }
                 }
-                State::Paused
+                Phase::Ready
                     if stats.finished
                         && !entry.complete()
                         && !self.queue.settings().seed_after_completion =>
                 {
                     Report::Completed { downloaded }
                 }
-                State::Paused => match self.session.unpause(handle).await {
+                Phase::Ready => match active.handle.resume().await {
                     Err(e) => Report::Failed(format!("{e:#}")),
                     Ok(()) if !stats.finished => Report::VerifiedIncomplete { downloaded },
                     Ok(()) if !entry.complete() => Report::Completed { downloaded },
                     Ok(()) => continue,
                 },
-                State::Live if stats.finished && !entry.complete() => {
+                Phase::Live if stats.finished && !entry.complete() => {
                     Report::Completed { downloaded }
                 }
-                State::Live if !entry.complete() => Report::Progress { downloaded },
-                State::Live => continue,
+                Phase::Live if !entry.complete() => Report::Progress { downloaded },
+                Phase::Live => continue,
             };
             if matches!(report, Report::Failed(_) | Report::Stopped) {
                 self.release(run).await?;
@@ -435,6 +565,84 @@ mod tests {
         .await
     }
 
+    fn client(db: &Path, rq: &Arc<Session>, cache: PathBuf, choice: EngineKind) -> Result<Engine> {
+        let mut queue = Queue::open(db)?;
+        if queue.settings().engine != choice {
+            let mut settings = queue.settings().clone();
+            settings.engine = choice;
+            queue.apply(now(), Input::Configure(settings))?;
+        }
+        let backend = match choice {
+            EngineKind::Libtorrent => Backend::Libtorrent(shardis_libtorrent::Session::new(true)?),
+            EngineKind::Rqbit => Backend::Rqbit(rq.clone()),
+        };
+        Engine::with_backend(queue, backend, cache)
+    }
+
+    fn listen_addr(engine: &Engine) -> SocketAddr {
+        match &engine.backend {
+            Backend::Rqbit(s) => s.listen_addr().unwrap(),
+            Backend::Libtorrent(s) => ([127, 0, 0, 1], s.listen_port()).into(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preference_waits_for_restart_but_upload_limit_is_live() -> Result<()> {
+        use stratum_core::UploadLimit;
+        let home = tempfile::tempdir()?;
+        let db = home.path().join("queue.sqlite");
+        let cache = home.path().join("torrents");
+        let rq = local(home.path()).await?;
+        let queue = Queue::open(&db)?;
+        assert_eq!(queue.settings().engine, EngineKind::Libtorrent);
+        let backend = Backend::open(queue.settings().engine, home.path(), true).await?;
+        let mut engine = Engine::with_backend(queue, backend, cache.clone())?;
+        let assert_rate = |engine: &Engine, expected: u32| -> Result<()> {
+            let actual = match &engine.backend {
+                Backend::Libtorrent(s) => s.limits()?.1,
+                Backend::Rqbit(s) => s.ratelimits.get_upload_bps().map_or(0, NonZeroU32::get),
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(
+                engine.upload_limit_bps().map_or(0, NonZeroU32::get),
+                expected
+            );
+            Ok(())
+        };
+        assert_rate(&engine, 1_250_000)?;
+        let mut pref = engine.queue.settings().clone();
+        pref.engine = EngineKind::Rqbit;
+        pref.upload = UploadLimit::Mbps(NonZeroU32::new(100).unwrap());
+        engine.apply(Input::Configure(pref.clone())).await?;
+        assert_eq!(engine.running_engine(), EngineKind::Libtorrent);
+        assert_rate(&engine, 12_500_000)?;
+        pref.upload = UploadLimit::Unlimited;
+        engine.apply(Input::Configure(pref)).await?;
+        assert_rate(&engine, 0)?;
+        engine.shutdown().await?;
+        drop(engine);
+        let queue = Queue::open(&db)?;
+        assert_eq!(queue.settings().engine, EngineKind::Rqbit);
+        let mut engine = Engine::new(queue, rq, cache);
+        assert_eq!(engine.running_engine(), EngineKind::Rqbit);
+        assert_rate(&engine, 0)?;
+        for (limit, expected) in [
+            (UploadLimit::Auto, 1_250_000),
+            (UploadLimit::Mbps(NonZeroU32::new(50).unwrap()), 6_250_000),
+            (
+                UploadLimit::LegacyKib(NonZeroU32::new(119).unwrap()),
+                121_856,
+            ),
+            (UploadLimit::Unlimited, 0),
+        ] {
+            let mut pref = engine.queue.settings().clone();
+            pref.upload = limit;
+            engine.apply(Input::Configure(pref)).await?;
+            assert_rate(&engine, expected)?;
+        }
+        engine.shutdown().await
+    }
+
     fn assert_available(path: &Path) -> Result<()> {
         #[cfg(windows)]
         {
@@ -465,6 +673,12 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn launch_and_delete_during_seeding() -> Result<()> {
+        launch(EngineKind::Libtorrent).await?;
+        launch(EngineKind::Rqbit).await
+    }
+
+    #[cfg(windows)]
+    async fn launch(choice: EngineKind) -> Result<()> {
         let home = tempfile::tempdir()?;
         let source = home.path().join("seed");
         let target = home.path().join("downloads");
@@ -495,11 +709,12 @@ mod tests {
             vec![seed.listen_addr().unwrap()],
         )
         .await?;
-        let mut engine = Engine::new(
-            Queue::open(home.path().join("queue.db"))?,
-            session.clone(),
+        let mut engine = client(
+            &home.path().join("queue.db"),
+            &session,
             home.path().join("profile/metadata"),
-        );
+            choice,
+        )?;
         engine.add(&preview, &target, vec![0]).await?;
         tokio::time::timeout(Duration::from_secs(40), async {
             loop {
@@ -536,7 +751,118 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn local_swarm() -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(45), transfer()).await?
+        tokio::time::timeout(Duration::from_secs(60), transfer(EngineKind::Rqbit)).await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn libtorrent_swarm() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(90), transfer(EngineKind::Libtorrent)).await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn switch_backends_keeps_the_saved_queue_and_rechecks_data() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(60), switch_backends()).await?
+    }
+
+    async fn switch_backends() -> Result<()> {
+        use stratum_core::UploadLimit;
+        let home = tempfile::tempdir()?;
+        let profile = home.path().join("profile");
+        fs::create_dir(&profile)?;
+        let db = profile.join("queue.sqlite");
+        let cache = profile.join("torrents");
+        let origin = home.path().join("origin");
+        let output = home.path().join("выбрано");
+        fs::create_dir(&origin)?;
+        fs::create_dir(&output)?;
+        let bytes = vec![71u8; 32768 + 811];
+        let path = origin.join("clip.bin");
+        fs::write(&path, &bytes)?;
+        let seed = local(&origin).await?;
+        let (meta, h) = seed
+            .create_and_serve_torrent(
+                &path,
+                CreateTorrentOptions {
+                    piece_length: Some(32768),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        h.wait_until_completed().await?;
+        let source = home.path().join("clip.torrent");
+        fs::write(&source, meta.as_bytes()?)?;
+        let rq = local(&output).await?;
+        let mut engine = client(&db, &rq, cache.clone(), EngineKind::Libtorrent)?;
+        let mut preview = engine.preview(Source::File(source)).await?;
+        preview.peers.push(seed.listen_addr().unwrap());
+        let key = preview.meta.key.clone();
+        engine.add(&preview, &output, vec![0]).await?;
+        wait_for_seed(&mut engine).await?;
+        let dest = output.join("clip.bin");
+        assert_eq!(fs::read(&dest)?, bytes);
+        seed.stop().await;
+        let mut settings = engine.queue.settings().clone();
+        settings.engine = EngineKind::Rqbit;
+        settings.upload = UploadLimit::Mbps(NonZeroU32::new(27).unwrap());
+        engine.apply(Input::Configure(settings)).await?;
+        assert_eq!(engine.running_engine(), EngineKind::Libtorrent);
+        assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
+        engine.shutdown().await?;
+        drop(engine);
+        assert_available(&dest)?;
+
+        // No peer is available to refill a discarded or truncated download.
+        let queue = Queue::open(&db)?;
+        assert_eq!(queue.settings().engine, EngineKind::Rqbit);
+        let mut engine = Engine::new(queue, rq, cache.clone());
+        assert_eq!(engine.upload_limit_bps().unwrap().get(), 3_375_000);
+        engine.tick().await?;
+        loop {
+            engine.tick().await?;
+            let entry = &engine.queue.entries()[0];
+            assert_eq!(entry.torrent().key, key);
+            if let Status::Failed(reason) = entry.status() {
+                anyhow::bail!("handoff failed: {reason}");
+            }
+            if entry
+                .run_id()
+                .and_then(|id| engine.snapshot(id))
+                .is_some_and(|s| s.phase == Phase::Live && s.finished)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let mut settings = engine.queue.settings().clone();
+        settings.engine = EngineKind::Libtorrent;
+        engine.apply(Input::Configure(settings)).await?;
+        engine.shutdown().await?;
+        drop(engine);
+        assert_available(&dest)?;
+        let mut edited = bytes.clone();
+        edited[32768] ^= 1;
+        fs::write(&dest, &edited)?;
+
+        // The new engine may not keep the old completion bit after an edit.
+        let queue = Queue::open(&db)?;
+        assert_eq!(queue.settings().engine, EngineKind::Libtorrent);
+        let backend = Backend::open(queue.settings().engine, &profile, true).await?;
+        let mut engine = Engine::with_backend(queue, backend, cache)?;
+        loop {
+            engine.tick().await?;
+            let e = &engine.queue.entries()[0];
+            if let Status::Failed(reason) = e.status() {
+                anyhow::bail!("reverse handoff failed: {reason}");
+            }
+            if e.status() == Status::Downloading && !e.complete() {
+                assert_eq!(e.downloaded(), 32768);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        engine.remove(key, false).await?;
+        assert_eq!(fs::read(dest)?, edited);
+        Ok(())
     }
 
     async fn wait_for_seed(engine: &mut Engine) -> Result<()> {
@@ -550,7 +876,7 @@ mod tests {
         }
     }
 
-    async fn transfer() -> Result<()> {
+    async fn transfer(choice: EngineKind) -> Result<()> {
         let home = tempfile::tempdir()?;
         let seed = home.path().join("seed");
         let target = home.path().join("downloads");
@@ -593,7 +919,7 @@ mod tests {
             .unwrap()
             .id;
         let key = preview.meta.key.clone();
-        let mut engine = Engine::new(Queue::open(&db)?, receiver.clone(), cache.clone());
+        let mut engine = client(&db, &receiver, cache.clone(), choice)?;
         let folder = target.join("seed");
         fs::create_dir(&folder)?;
         let skipped = folder.join("other.bin");
@@ -630,7 +956,14 @@ mod tests {
             home.path().join("third-profile/metadata"),
         );
         let mut downstream_preview = magnet;
-        downstream_preview.peers = vec![receiver.listen_addr().unwrap()];
+        downstream_preview.peers = vec![listen_addr(&engine)];
+        let run = engine.queue.entries()[0].run_id().unwrap();
+        assert_eq!(
+            engine.snapshot(run).unwrap().file_progress[id as usize],
+            data.len() as u64
+        );
+        assert!(engine.pieces(run)?.into_iter().any(|bit| bit));
+        engine.connected_peers(run)?;
         downstream
             .add(&downstream_preview, &third_dir, vec![id])
             .await?;
@@ -647,7 +980,7 @@ mod tests {
             engine
                 .active
                 .values()
-                .any(|a| a.handle.stats().uploaded_bytes > 0)
+                .any(|a| a.handle.snapshot().is_ok_and(|s| s.uploaded_bytes > 0))
         );
         downstream.remove(key.clone(), true).await?;
         third.stop().await;
@@ -655,7 +988,7 @@ mod tests {
         engine.apply(Input::Stop(key.clone())).await?;
         assert_available(&dest)?;
         drop(engine);
-        let mut restored = Engine::new(Queue::open(&db)?, receiver.clone(), cache.clone());
+        let mut restored = client(&db, &receiver, cache.clone(), choice)?;
         restored.tick().await?;
         assert_eq!(restored.queue.entries()[0].status(), Status::Stopped);
         assert_eq!(
@@ -719,7 +1052,7 @@ mod tests {
         assert!(!dest.exists() && !restored.queue.entries()[0].complete());
         assert!(restored.repair(key.clone(), Some(1 - id)).await.is_err());
         drop(restored);
-        let mut restored = Engine::new(Queue::open(&db)?, receiver.clone(), cache);
+        let mut restored = client(&db, &receiver, cache, choice)?;
         restored.peers.insert(key.clone(), vec![peer]);
         restored.tick().await?;
         assert!(!dest.exists());

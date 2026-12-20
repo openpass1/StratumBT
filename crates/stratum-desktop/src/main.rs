@@ -222,6 +222,9 @@ fn action(app: &App, tx: &Sender, name: &str) {
 fn bind(app: &App, tx: Sender) {
     app.on_graph(view::graph);
     app.set_version(update::VERSION.into());
+    app.set_libtorrent_version(shardis_libtorrent::version().into());
+    app.set_licenses(include_str!("../../../THIRD_PARTY.txt").into());
+    app.set_max_upload_mbps(stratum_core::UploadLimit::MAX_MBPS as i32);
     app.set_update_text("Нажмите «Проверить», чтобы найти новую версию.".into());
     app.set_counts(view::model(vec![0; 6]));
     app.set_columns(view::model(stratum_core::DEFAULT_COLUMNS.to_vec()));

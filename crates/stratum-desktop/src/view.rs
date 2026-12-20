@@ -1,12 +1,11 @@
 use std::{collections::VecDeque, num::NonZeroU32, path::Path};
 
-use anyhow::{Result, ensure};
-use librqbit::{Api, TorrentStatsState};
-use shardis::engine::{Engine, now};
+use anyhow::{Context, Result, ensure};
+use shardis::engine::{Engine, Phase, now};
 use slint::{Model, ModelRc, SharedString, VecModel};
-use stratum_core::{Palette, Settings, Status, Theme, UpdateChannel};
+use stratum_core::{EngineKind, Palette, Settings, Status, Theme, UpdateChannel, UploadLimit};
 
-use crate::{App, Line, Options, Row, Sample};
+use crate::{App, Line, Options, Row, Sample, UploadMode};
 
 pub fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
@@ -17,6 +16,14 @@ fn num(n: Option<NonZeroU32>) -> i32 {
 }
 
 pub fn prefs(s: &Settings) -> Options {
+    let (upload_mode, upload_mbps, legacy_kib) = match s.upload {
+        UploadLimit::Auto => (UploadMode::Auto, 10, String::new()),
+        UploadLimit::Unlimited => (UploadMode::Unlimited, 10, String::new()),
+        UploadLimit::Mbps(n) => (UploadMode::Manual, n.get() as i32, String::new()),
+        // Keep the original value even when it is below 1 Mbit/s or larger
+        // than Slint's signed integer range.
+        UploadLimit::LegacyKib(n) => (UploadMode::Legacy, 10, n.to_string()),
+    };
     Options {
         limit: num(s.max_downloads),
         smart: s.smart_queue,
@@ -25,7 +32,10 @@ pub fn prefs(s: &Settings) -> Options {
         start: s.auto_start,
         seed: s.seed_after_completion,
         download: num(s.download_kib_per_sec),
-        upload: num(s.upload_kib_per_sec),
+        rqbit: s.engine == EngineKind::Rqbit,
+        upload_mode,
+        upload_mbps,
+        legacy_kib: legacy_kib.into(),
         folder: s.default_directory.as_deref().unwrap_or_default().into(),
         theme: match s.theme {
             Theme::System => 0,
@@ -48,18 +58,38 @@ pub fn settings(p: Options) -> Result<Settings> {
         "Выберите существующую папку загрузок"
     );
     ensure!(
-        [p.download, p.upload]
-            .iter()
-            .all(|n| *n == 0 || (16..=4194303).contains(n)),
-        "Допустимый лимит от 16 до 4 194 303 КиБ/с или 0"
+        p.download == 0 || (16..=4194303).contains(&p.download),
+        "Допустимый лимит приёма от 16 до 4 194 303 КиБ/с или 0"
     );
+    let upload = match p.upload_mode {
+        UploadMode::Auto => UploadLimit::Auto,
+        UploadMode::Unlimited => UploadLimit::Unlimited,
+        UploadMode::Manual => {
+            ensure!(
+                (1..=UploadLimit::MAX_MBPS as i32).contains(&p.upload_mbps),
+                "Лимит отдачи от 1 до {} Мбит/с",
+                UploadLimit::MAX_MBPS
+            );
+            UploadLimit::Mbps(NonZeroU32::new(p.upload_mbps as u32).unwrap())
+        }
+        UploadMode::Legacy => UploadLimit::LegacyKib(
+            p.legacy_kib
+                .parse()
+                .context("Некорректный прежний лимит отдачи")?,
+        ),
+    };
     let mut s = Settings {
         max_downloads: NonZeroU32::new(p.limit as u32),
         smart_queue: p.smart,
         auto_start: p.start,
         seed_after_completion: p.seed,
         download_kib_per_sec: NonZeroU32::new(p.download as u32),
-        upload_kib_per_sec: NonZeroU32::new(p.upload as u32),
+        engine: if p.rqbit {
+            EngineKind::Rqbit
+        } else {
+            EngineKind::Libtorrent
+        },
+        upload,
         default_directory: Some(p.folder.to_string()),
         theme: match p.theme {
             1 => Theme::Light,
@@ -88,6 +118,15 @@ pub fn settings(p: Options) -> Result<Settings> {
     s.idle_secs = NonZeroU32::new(p.idle.max(1) as u32).unwrap();
     s.retry_secs = NonZeroU32::new(p.retry.max(1) as u32).unwrap();
     Ok(s)
+}
+
+pub fn upload_label(rate: Option<NonZeroU32>) -> SharedString {
+    match rate.map(NonZeroU32::get) {
+        None => "без ограничений".into(),
+        Some(rate) if rate.is_multiple_of(125_000) => format!("{} Мбит/с", rate / 125_000).into(),
+        Some(rate) if rate.is_multiple_of(1024) => format!("{} КиБ/с", rate / 1024).into(),
+        Some(rate) => format!("{} Б/с", rate).into(),
+    }
 }
 
 pub fn bytes(n: u64) -> String {
@@ -207,28 +246,22 @@ impl View {
             let status = entry.status();
             let meta = engine.meta.get(&t.key);
             let total = meta.map_or(0, |m| m.selected_size(&t.files));
-            let handle = entry.run_id().and_then(|id| engine.handle(id));
-            let stats = handle.map(|h| h.stats());
+            let stats = entry.run_id().and_then(|id| engine.snapshot(id));
             let auditing = engine.checking(&t.key);
             let audit = engine.audit(&t.key);
             let missing = audit.is_some_and(|a| !a.missing.is_empty());
             let mismatch = audit.is_some_and(|a| !a.mismatched.is_empty());
-            let checking = auditing
-                || stats.as_ref().is_some_and(|s| {
-                    matches!(
-                        s.state,
-                        TorrentStatsState::Initializing { .. } | TorrentStatsState::Paused
-                    )
-                });
-            let live = stats.as_ref().and_then(|s| s.live.as_ref());
-            let d = live.map_or(0, |l| l.download_speed.as_bytes());
-            let u = live.map_or(0, |l| l.upload_speed.as_bytes());
-            let connected = live.map_or(0, |l| l.snapshot.peer_stats.live);
-            let seeds = live
-                .map_or(0, |l| l.snapshot.peer_stats.live_seeders)
-                .min(connected);
-            let peers = connected - seeds;
-            let totals = engine.totals(&t.key);
+            let checking = auditing || stats.is_some_and(|s| s.phase != Phase::Live);
+            let live = stats.filter(|s| s.phase == Phase::Live);
+            let d = live.map_or(0, |s| s.download_bps);
+            let u = live.map_or(0, |s| s.upload_bps);
+            let seeds = live.map_or(0, |s| s.seeds);
+            let peers = live.map_or(0, |s| s.peers);
+            let connected = seeds + peers;
+            let totals = match engine.running_engine() {
+                EngineKind::Libtorrent => stats.map(|s| s.totals).unwrap_or_default(),
+                EngineKind::Rqbit => engine.totals(&t.key),
+            };
             down += d;
             up += u;
             let (state, label) = match status {
@@ -380,27 +413,24 @@ impl View {
         if self.tab == 4 {
             lines.extend(engine.log.iter().map(|msg| line(msg.as_str(), "")));
         } else if let Some(entry) = entries.iter().find(|e| e.torrent().key == self.key) {
-            let api = Api::new(engine.session.clone(), None);
-            let h = entry.run_id().and_then(|id| engine.handle(id));
+            let run = entry.run_id();
+            let stats = run.and_then(|id| engine.snapshot(id));
             let t = entry.torrent();
             let meta = engine.meta.get(&self.key);
             match self.tab {
                 0 if s.piece_map => {
-                    if let Some(handle) = h
-                        && let Ok((bits, len)) = api.api_dump_haves(handle.id().into())
+                    if let Some(id) = run
+                        && let Ok(bits) = engine.pieces(id)
                     {
-                        let n = len as usize;
-                        // Bound the number of elements painted, even for large torrents.
-                        let step = n.div_ceil(320).max(1);
-                        pieces = bits[..n]
+                        let step = bits.len().div_ceil(320).max(1);
+                        pieces = bits
                             .chunks(step)
-                            .map(|b| b.count_ones() as f32 / b.len() as f32)
+                            .map(|b| b.iter().filter(|v| **v).count() as f32 / b.len() as f32)
                             .collect();
                     }
                 }
                 1 => {
                     if let Some(m) = meta {
-                        let stats = h.map(|h| h.stats());
                         for file in &m.files {
                             let selected =
                                 t.files.is_empty() || t.files.binary_search(&file.id).is_ok();
@@ -459,30 +489,24 @@ impl View {
                     }
                 }
                 2 => {
-                    if let Some(handle) = h
-                        && let Ok(snapshot) =
-                            api.api_peer_stats(handle.id().into(), Default::default())
+                    if let Some(id) = run
+                        && let Ok(peers) = engine.connected_peers(id)
                     {
-                        for (addr, peer) in snapshot.peers {
+                        for peer in peers {
                             lines.push(line(
-                                format!("{addr}    {}", peer.client_name.unwrap_or_default()),
+                                format!("{}    {}", peer.address, peer.client),
                                 format!(
                                     "↓ {}     ↑ {}",
-                                    bytes(peer.counters.fetched_bytes),
-                                    bytes(peer.counters.uploaded_bytes)
+                                    bytes(peer.downloaded),
+                                    bytes(peer.uploaded)
                                 ),
                             ));
                         }
                         lines.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
                     }
-                    let discovered = h
-                        .and_then(|h| h.stats().live)
-                        .map(|live| {
-                            format!(
-                                "Обнаружено адресов за сеанс   {}",
-                                live.snapshot.peer_stats.seen
-                            )
-                        })
+                    let discovered = stats
+                        .filter(|s| s.phase == Phase::Live)
+                        .map(|s| format!("Известно адресов   {}", s.discovered))
                         .unwrap_or_default();
                     lines.insert(
                         0,
@@ -570,6 +594,8 @@ impl View {
     pub fn render(&mut self, engine: &Engine, ui: &slint::Weak<App>, sample: bool) {
         let snap = self.snapshot(engine, sample);
         let options = prefs(engine.queue.settings());
+        let running_rqbit = engine.running_engine() == EngineKind::Rqbit;
+        let active_upload = upload_label(engine.upload_limit_bps());
         let columns = engine.queue.settings().columns;
         let (filter, tab) = (self.filter, self.tab);
         let (column, descending) = (self.column, self.descending);
@@ -577,6 +603,8 @@ impl View {
             if app.get_prefs() != options {
                 app.set_prefs(options);
             }
+            app.set_running_rqbit(running_rqbit);
+            app.set_active_upload(active_upload);
             if !app.get_columns().iter().eq(columns) {
                 app.set_columns(model(columns.to_vec()));
             }

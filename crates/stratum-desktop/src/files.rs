@@ -1,8 +1,10 @@
 //! Map a torrent's selected files to a download directory. All disk operations
 //! use paths rebuilt from validated metainfo, never strings supplied by a row.
 mod audit;
+mod native;
 pub use audit::Audit;
 pub(crate) use audit::verify;
+pub(crate) use native::before_native_start;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -266,7 +268,7 @@ impl Plan {
         })
     }
 
-    // Only reserve new names. Existing data stays in place for librqbit to
+    // Only reserve new names. Existing data stays in place for the engine to
     // verify before overwriting incomplete or corrupt pieces.
     pub fn reserve(&self, preview: &Preview, cache: &Path) -> Result<Reservations> {
         let root = output(&self.torrent)?;
@@ -472,41 +474,55 @@ pub(crate) fn missing(t: &Torrent, meta: &Meta) -> BTreeSet<u32> {
         .collect()
 }
 
-pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactory, Handles)> {
+/// A checked set of paths shared by both adapters. The download folder never
+/// contributes paths for skipped files, even when a piece spans both.
+#[derive(Clone)]
+struct StoragePlan {
+    paths: BTreeMap<usize, (PathBuf, Stamp)>,
+    scratch: PathBuf,
+    guard: Option<Arc<WriteLog>>,
+}
+
+fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
+    ensure!(t.key == meta.key, "Изменился хеш раздачи");
     let root = output(t)?;
     check_directory(root)?;
+    let scratch = Path::new(&t.source).with_extension("parts");
+    check_directory(&scratch)?;
     let mut ownership = Ownership::load(t)?;
     let legacy = ownership.files.is_empty();
     let mut originals = BTreeMap::new();
-    let mut changed = false;
+    let mut paths = BTreeMap::new();
     for f in meta.files.iter().filter(|f| selected(&t.files, f.id)) {
         let path = root.join(&f.name);
-        let stamp = match inspect_file(&path)? {
-            Some(current) if !legacy => {
-                ownership.verify(f.id, &current, &path)?;
-                if ownership.reused.contains(&f.id) {
-                    ensure!(
-                        ownership.files.get(&f.id) == Some(&current),
-                        "Файл изменился после подтверждения. Добавьте торрент заново — {}",
-                        path.display()
-                    );
-                    originals.insert(
-                        f.id as usize,
-                        Original {
-                            size: current.size,
-                            changed: AtomicBool::new(false),
-                        },
-                    );
-                }
-                continue;
+        let current = inspect_file(&path)?
+            .with_context(|| format!("Нет файла {}. Нажмите «Восстановить»", f.name))?;
+        if legacy {
+            ownership.files.insert(f.id, current.clone());
+        } else {
+            ownership.verify(f.id, &current, &path)?;
+            if ownership.reused.contains(&f.id) {
+                ensure!(
+                    ownership.files.get(&f.id) == Some(&current),
+                    "Файл изменился после подтверждения. Добавьте торрент заново — {}",
+                    path.display()
+                );
+                originals.insert(
+                    f.id as usize,
+                    Original {
+                        size: current.size,
+                        changed: AtomicBool::new(false),
+                    },
+                );
             }
-            Some(current) => current,
-            None => bail!("Нет файла {}. Нажмите «Восстановить»", f.name),
-        };
-        ownership.files.insert(f.id, stamp);
-        changed = true;
+        }
+        paths.insert(f.id as usize, (path, current));
     }
-    if changed {
+    ensure!(
+        !paths.is_empty() && (t.files.is_empty() || t.files.len() == paths.len()),
+        "Неверный список выбранных файлов"
+    );
+    if legacy {
         ownership.save(t)?;
     }
     let guard = if originals.is_empty() {
@@ -521,24 +537,19 @@ pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactor
             ),
         }))
     };
-    let handles = Handles::default();
-    let paths = meta
-        .files
-        .iter()
-        .filter(|f| selected(&t.files, f.id))
-        .map(|f| {
-            (
-                f.id as usize,
-                (root.join(&f.name), ownership.files[&f.id].clone()),
-            )
-        })
-        .collect();
+    Ok(StoragePlan {
+        paths,
+        scratch,
+        guard,
+    })
+}
+
+pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactory, Handles)> {
+    let handles = Arc::new(RqbitHandles::default());
     Ok((
         Box::new(SelectiveStorage {
             handles: handles.clone(),
-            paths,
-            scratch: Path::new(&t.source).with_extension("parts"),
-            guard,
+            plan: prepare_storage(t, meta)?,
         }),
         handles,
     ))
@@ -596,13 +607,11 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
 /// neighbours. Keep those boundary bytes away from unselected user files.
 #[derive(Clone)]
 struct SelectiveStorage {
-    handles: Handles,
-    paths: BTreeMap<usize, (PathBuf, Stamp)>,
-    scratch: PathBuf,
-    guard: Option<Arc<WriteLog>>,
+    handles: Arc<RqbitHandles>,
+    plan: StoragePlan,
 }
 
-use crate::handles::Handles;
+use crate::handles::{Handles, RqbitHandles};
 use librqbit::{
     ManagedTorrentShared, TorrentMetadata,
     storage::{
@@ -626,28 +635,28 @@ impl StorageFactory for SelectiveStorage {
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
     ) -> Result<Self::Storage> {
-        check_directory(&self.scratch)?;
+        check_directory(&self.plan.scratch)?;
         let mut paths = Vec::with_capacity(metadata.file_infos.len());
         for (i, file) in metadata.file_infos.iter().enumerate() {
             if file.attrs.padding {
                 paths.push(None);
-            } else if let Some((path, stamp)) = self.paths.get(&i) {
+            } else if let Some((path, stamp)) = self.plan.paths.get(&i) {
                 let current = inspect_file(path)?.context("Файл исчез до начала загрузки")?;
                 ensure!(stamp.same_file(&current), "Файл заменён до начала загрузки");
                 paths.push(Some((path.clone(), current)));
             } else {
-                let path = self.scratch.join(i.to_string());
+                let path = self.plan.scratch.join(i.to_string());
                 let stamp = if let Some(stamp) = inspect_file(&path)? {
                     stamp
                 } else {
-                    fs::create_dir_all(&self.scratch)?;
+                    fs::create_dir_all(&self.plan.scratch)?;
                     create_new(&path)?
                 };
                 paths.push(Some((path, stamp)));
             }
         }
         let storage = self.handles.open(shared, metadata, paths)?;
-        if let Some(log) = self.guard.clone() {
+        if let Some(log) = self.plan.guard.clone() {
             return Ok(Box::new(CheckedStorage {
                 inner: storage,
                 log,
@@ -792,6 +801,149 @@ mod tests {
             }
             .into(),
         }
+    }
+
+    fn reserve_native(home: &Path, preview: &Preview, ids: Vec<u32>) -> Result<Torrent> {
+        let cache = home.join("profile/torrents");
+        let plan = Plan::new(preview, &cache, home, ids, false, &HashSet::new())?;
+        plan.reserve(preview, &cache)?.committed = true;
+        Ok(plan.torrent)
+    }
+
+    #[test]
+    fn native_keeps_skipped_files_private_and_does_not_claim_unchanged_originals() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let preview = preview();
+        let first = dir.path().join("first.dat");
+        let last = dir.path().join("nested/last.dat");
+        fs::create_dir(dir.path().join("nested"))?;
+        fs::write(&first, b"ok")?;
+        fs::write(&last, b"mine")?;
+        let t = reserve_native(dir.path(), &preview, vec![0])?;
+        let (storage, handles) = before_native_start(&t, &preview.meta)?;
+        let scratch = Path::new(&t.source).with_extension("parts");
+        let mut buf = [0; 4];
+        let missing = storage.read(1, 0, &mut buf).unwrap_err();
+        assert_eq!(
+            missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::UnexpectedEof
+        );
+        assert!(!scratch.exists());
+        storage.write(0, 0, b"ok")?;
+        storage.write(1, 0, b"data")?;
+        handles.finish_verified(true, &[2, 4])?;
+        storage.read(1, 0, &mut buf)?;
+        assert_eq!(&buf, b"data");
+        assert_eq!(fs::read(scratch.join("1"))?, b"data");
+        handles.close();
+        assert!(storage.read(1, 0, &mut buf).is_err());
+        let (reopened, handles) = before_native_start(&t, &preview.meta)?;
+        reopened.read(1, 0, &mut buf)?;
+        assert_eq!(&buf, b"data");
+        handles.close();
+        remove_selected(&t, &preview.meta, &HashSet::new())?;
+        assert_eq!(fs::read(first)?, b"ok");
+        assert_eq!(fs::read(last)?, b"mine");
+        Ok(())
+    }
+
+    #[test]
+    fn native_checks_indices_ranges_and_releases_verified_files_individually() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut preview = preview();
+        let meta = Arc::get_mut(&mut preview.meta).unwrap();
+        meta.files[1].id = 2; // The index in between is a padding file.
+        let t = reserve_native(dir.path(), &preview, vec![0, 2])?;
+        let (storage, handles) = before_native_start(&t, &preview.meta)?;
+        assert_eq!(storage.info_hash(), t.key);
+        assert_eq!(storage.layout(), [(0, 2), (2, 4)]);
+        assert!(storage.write(1, 0, b"!").is_err());
+        assert!(storage.read(2, u64::MAX, &mut [0]).is_err());
+        assert!(storage.write(0, 1, b"!!").is_err());
+        assert!(storage.read(2, 0, &mut [0; 4]).is_err());
+        let last = dir.path().join("nested/last.dat");
+        assert_eq!(fs::metadata(&last)?.len(), 0);
+        storage.write(2, 2, b"cd")?;
+        storage.write(2, 0, b"ab")?;
+        handles.finish_verified(false, &[0, 0, 4])?;
+        assert_eq!(fs::read(&last)?, b"abcd");
+        assert!(storage.write(2, 1, b"!").is_err());
+        fs::rename(&last, dir.path().join("saved"))?;
+        fs::write(&last, b"mine")?;
+        assert!(storage.read(2, 0, &mut [0; 4]).is_err());
+        storage.write(0, 0, b"ok")?;
+        handles.close();
+        assert!(storage.write(0, 0, b"no").is_err());
+        assert!(before_native_start(&t, &preview.meta).is_err());
+        assert_eq!(fs::read(last)?, b"mine");
+        Ok(())
+    }
+
+    #[test]
+    fn native_rechecks_the_actual_handle_before_first_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let preview = preview();
+        let t = reserve_native(dir.path(), &preview, vec![0])?;
+        let (storage, handles) = before_native_start(&t, &preview.meta)?;
+        let path = dir.path().join("first.dat");
+        fs::rename(&path, dir.path().join("saved"))?;
+        fs::write(&path, b"my")?;
+        assert!(storage.write(0, 0, b"NO").is_err());
+        assert_eq!(fs::read(&path)?, b"my");
+        fs::remove_file(&path)?;
+        assert!(storage.write(0, 0, b"NO").is_err());
+        assert!(!path.exists());
+        handles.close();
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_excludes_edits_until_the_file_is_verified() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let preview = preview();
+        let path = dir.path().join("first.dat");
+        fs::write(&path, b"aa")?;
+        let t = reserve_native(dir.path(), &preview, vec![0])?;
+        let (storage, handles) = before_native_start(&t, &preview.meta)?;
+        let external_write = || fs::OpenOptions::new().write(true).open(&path);
+        storage.read(0, 0, &mut [0; 2])?;
+        assert_eq!(external_write().unwrap_err().raw_os_error(), Some(32));
+        storage.write(0, 0, b"ab")?;
+        assert_eq!(external_write().unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(fs::read(&path)?, b"ab");
+        handles.finish_verified(false, &[2])?;
+        storage.read(0, 0, &mut [0; 2])?;
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(path)?,
+        );
+        handles.close();
+        Ok(())
+    }
+
+    #[test]
+    fn native_only_truncates_confirmed_oversize_targets_after_verification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let preview = preview();
+        let path = dir.path().join("first.dat");
+        fs::write(&path, b"ok-old")?;
+        let t = reserve_native(dir.path(), &preview, vec![0])?;
+        let (storage, handles) = before_native_start(&t, &preview.meta)?;
+        let mut buf = [0; 2];
+        storage.read(0, 0, &mut buf)?;
+        assert_eq!(&buf, b"ok");
+        handles.finish_verified(false, &[1])?;
+        assert_eq!(fs::read(&path)?, b"ok-old");
+        handles.finish_verified(true, &[2])?;
+        assert_eq!(fs::read(&path)?, b"ok");
+        handles.close();
+        remove_selected(&t, &preview.meta, &HashSet::new())?;
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

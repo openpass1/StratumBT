@@ -1,14 +1,16 @@
 import { Context } from "menus.slint";
 import { Wordmark } from "identity.slint";
-import { AboutSlint, ListView, LineEdit, CheckBox, ComboBox, SpinBox, Switch, Palette } from "std-widgets.slint";
+import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, Switch, Palette } from "std-widgets.slint";
 import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter } from "controls.slint";
 import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
 export { Row, Line, Sample }
 
 export struct Choice { name: string, size: string, checked: bool, id: int }
+export enum UploadMode { auto, manual, unlimited, legacy }
 export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
-    upload: int, folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
+    rqbit: bool, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
+    folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
     card: bool, preview: bool, automatic: bool,
 }
 
@@ -74,6 +76,12 @@ export component App inherits Window {
     in property <int> tab;
     in property <Options> prefs;
     in property <string> version;
+    in property <string> libtorrent-version;
+    in property <string> licenses;
+    in property <bool> running-rqbit;
+    in property <string> active-upload;
+    in property <int> max-upload-mbps;
+    private property <string> engine-name: running-rqbit ? "librqbit" : "libtorrent";
     in-out property <int> modal;
     in-out property <string> error-message;
     in-out property <string> magnet;
@@ -111,6 +119,7 @@ export component App inherits Window {
     public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
     public function cancel() {
         if !updating && !pending-action {
+            if modal == 10 { modal = 7; return; }
             if modal == 8 {
                 action("decline"); modal = 3; return;
             }
@@ -229,15 +238,15 @@ export component App inherits Window {
         background: #0c193c70;
         TouchArea { clicked => { root.cancel(); } }
         Panel {
-            width: 596px;
-            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 ? 415px : root.modal == 6 ? 300px : 265px;
+            width: root.modal == 10 ? 726px : 596px;
+            height: root.modal == 10 || root.modal == 4 || root.modal == 3 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
                 padding: 23px; spacing: 15px;
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
+                        text: root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
                     Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating && !root.pending-action; clicked => { root.cancel(); } }
@@ -302,7 +311,7 @@ export component App inherits Window {
                     spacing: 14px;
                     HorizontalLayout {
                         spacing: 5px; height: 35px;
-                        for title[i] in ["Очередь","Загрузки","Оформление"]: Action {
+                        for title[i] in ["Очередь","Загрузки","Сеть","Оформление"]: Action {
                             label: title; has-icon: false; selected: root.settings-tab == i;
                             clicked => { root.settings-tab = i; }
                         }
@@ -335,17 +344,68 @@ export component App inherits Window {
                         }
                         Switch { text: "Запускать новые загрузки автоматически"; checked: root.draft.start; toggled => { root.draft.start = self.checked; } }
                         Switch { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled => { root.draft.seed = self.checked; } }
-                        Hint { text: "Лимиты скорости в КиБ/с   ·   0 без ограничений, минимум 16"; }
-                        HorizontalLayout {
-                            Label { text: "Приём"; horizontal-stretch: 1; }
-                            SpinBox { width: 158px; minimum: 0; maximum: 4194303; step-size: 16; value: root.draft.download; edited(v) => { root.draft.download = v; } }
-                        }
-                        HorizontalLayout {
-                            Label { text: "Отдача"; horizontal-stretch: 1; }
-                            SpinBox { width: 158px; minimum: 0; maximum: 4194303; step-size: 16; value: root.draft.upload; edited(v) => { root.draft.upload = v; } }
-                        }
                     }
                     if root.settings-tab == 2: VerticalLayout {
+                        spacing: 11px; alignment: start;
+                        HorizontalLayout {
+                            spacing: 4px; height: 35px;
+                            Label { text: "Движок BitTorrent"; font-weight: 600; horizontal-stretch: 1; }
+                            for engine[i] in ["libtorrent", "librqbit"]: Action {
+                                width: 116px; label: engine; has-icon: false;
+                                selected: root.draft.rqbit == (i == 1);
+                                clicked => { root.draft.rqbit = (i == 1); }
+                            }
+                        }
+                        Hint {
+                            text: root.draft.rqbit == root.running-rqbit
+                                ? "Сейчас работает " + root.engine-name + ". Смена движка — после перезапуска Shardis."
+                                : "Сейчас работает " + root.engine-name + ". После перезапуска включится " + (root.draft.rqbit ? "librqbit." : "libtorrent.");
+                            color: root.draft.rqbit == root.running-rqbit ? Colors.muted : Colors.ink;
+                            wrap: word-wrap;
+                        }
+                        Rule {}
+                        HorizontalLayout {
+                            VerticalLayout {
+                                spacing: 3px; horizontal-stretch: 1;
+                                Label { text: "Лимит приёма, КиБ/с"; font-weight: 600; }
+                                Hint { text: "0 — без ограничений, минимум 16 КиБ/с"; }
+                            }
+                            SpinBox { accessible-label: "Лимит приёма в КиБ/с"; width: 158px; minimum: 0; maximum: 4194303; step-size: 16; value: root.draft.download; edited(v) => { root.draft.download = v; } }
+                        }
+                        Rule {}
+                        HorizontalLayout {
+                            Label { text: "Общий лимит отдачи"; font-weight: 600; horizontal-stretch: 1; }
+                            Hint { text: "Сейчас   " + root.active-upload; color: Colors.ink; horizontal-alignment: right; }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px; height: 35px;
+                            Action { label: "Авто"; has-icon: false; selected: root.draft.upload-mode == UploadMode.auto; clicked => { root.draft.upload-mode = UploadMode.auto; } }
+                            Action { label: "Вручную"; has-icon: false; selected: root.draft.upload-mode == UploadMode.manual; clicked => { root.draft.upload-mode = UploadMode.manual; } }
+                            Action { label: "Без ограничений"; has-icon: false; selected: root.draft.upload-mode == UploadMode.unlimited; clicked => { root.draft.upload-mode = UploadMode.unlimited; } }
+                            if root.draft.legacy-kib != "": Action { label: "Прежний лимит"; has-icon: false; selected: root.draft.upload-mode == UploadMode.legacy; clicked => { root.draft.upload-mode = UploadMode.legacy; } }
+                        }
+                        if root.draft.upload-mode == UploadMode.auto: Hint {
+                            text: "50 Мбит/с, если все активные торренты на SSD.\n10 Мбит/с, если есть HDD или тип диска неизвестен.";
+                            wrap: word-wrap;
+                        }
+                        if root.draft.upload-mode == UploadMode.manual: HorizontalLayout {
+                            Label { text: "Скорость отдачи, Мбит/с"; horizontal-stretch: 1; }
+                            SpinBox {
+                                accessible-label: "Лимит отдачи в Мбит/с";
+                                width: 158px; minimum: 1; maximum: root.max-upload-mbps;
+                                value: root.draft.upload-mbps;
+                                edited(v) => { root.draft.upload-mbps = v; }
+                            }
+                        }
+                        if root.draft.upload-mode == UploadMode.unlimited: Hint {
+                            text: "Shardis не будет ограничивать скорость отдачи.";
+                        }
+                        if root.draft.upload-mode == UploadMode.legacy: Hint {
+                            text: "Сохранён лимит " + root.draft.legacy-kib + " КиБ/с. Для новой скорости выберите «Вручную».";
+                            wrap: word-wrap;
+                        }
+                    }
+                    if root.settings-tab == 3: VerticalLayout {
                         spacing: 13px; alignment: start;
                         HorizontalLayout {
                             Label { text: "Тема"; horizontal-stretch: 1; }
@@ -398,12 +458,29 @@ export component App inherits Window {
                         VerticalLayout {
                             spacing: 4px; alignment: center;
                             Label { text: logo.product; font-size: 25px; letter-spacing: -0.5px; font-weight: 700; }
-                            Label { text: root.version + "   ·   Windows x64"; }
+                            Label { text: root.version + "   ·   Windows x64   ·   " + root.engine-name; }
+                            Hint { text: "libtorrent " + root.libtorrent-version + "   ·   BSD 3-Clause"; }
                             Hint { text: "librqbit 9.1   ·   Apache License 2.0"; }
                         }
                     }
                     Rule {}
                     AboutSlint { height: 110px; }
+                    HorizontalLayout {
+                        height: 35px; alignment: center;
+                        Action { label: "Лицензии компонентов"; width: 216px; has-icon: false; selected: true; clicked => { root.modal = 10; } }
+                    }
+                }
+                if root.modal == 10: VerticalLayout {
+                    spacing: 15px;
+                    TextEdit {
+                        accessible-label: "Тексты лицензий";
+                        text: root.licenses; read-only: true;
+                        wrap: word-wrap; vertical-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        height: 35px; alignment: end;
+                        Action { label: "Назад"; has-icon: false; primary: true; clicked => { root.cancel(); } }
+                    }
                 }
                 if root.modal == 9: VerticalLayout {
                     spacing: 12px;

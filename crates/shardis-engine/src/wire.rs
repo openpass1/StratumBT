@@ -1,0 +1,243 @@
+//! A single-file BEP 3 interoperability harness, deliberately limited to
+//! loopback. Call it on a worker thread with trusted v1 metadata and a fresh,
+//! exclusively owned file. No path, tracker or session state comes from a peer.
+
+#[path = "wire_codec.rs"]
+mod codec;
+
+use std::{
+    fs::File,
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    net::{SocketAddr, TcpStream},
+};
+
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+
+use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
+use codec::{Connection, Event, FRAME_CAPACITY};
+
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+const MAX_PIECE: u32 = 4 * 1024 * 1024;
+const WINDOW: usize = 8;
+const PEER: u64 = 1;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+/// Metadata supplied by the test controller. The info hash must come from the
+/// original bencoded info dictionary. This module never constructs one.
+#[derive(Clone, Copy)]
+pub struct V1<'a> {
+    info_hash: [u8; 20],
+    length: u64,
+    piece_size: u32,
+    hashes: &'a [[u8; 20]],
+}
+
+/// Only a complete, locally verified snapshot can be served. This bounded
+/// lab copy lets us close the file before accepting an incoming connection.
+pub struct Verified<'a> {
+    meta: V1<'a>,
+    bytes: Vec<u8>,
+}
+
+impl<'a> V1<'a> {
+    /// Limit both memory and bitfield size before establishing a connection.
+    pub fn new(
+        info_hash: [u8; 20],
+        length: u64,
+        piece_size: u32,
+        hashes: &'a [[u8; 20]],
+    ) -> io::Result<Self> {
+        if !(1..=MAX_FILE).contains(&length)
+            || !(BLOCK_SIZE..=MAX_PIECE).contains(&piece_size)
+            || length.div_ceil(u64::from(piece_size)) != hashes.len() as u64
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "unsupported v1 geometry",
+            ));
+        }
+        Ok(Self {
+            info_hash,
+            length,
+            piece_size,
+            hashes,
+        })
+    }
+
+    fn piece_len(&self, index: u32) -> io::Result<u32> {
+        if index as usize >= self.hashes.len() {
+            return Err(invalid("unknown piece index"));
+        }
+        let left = self.length - u64::from(index) * u64::from(self.piece_size);
+        Ok(left.min(u64::from(self.piece_size)) as u32)
+    }
+
+    fn offset(&self, block: Block) -> usize {
+        block.index as usize * self.piece_size as usize + block.begin as usize
+    }
+
+    fn matches(&self, index: u32, piece: &[u8]) -> bool {
+        // The v1 wire format mandates SHA-1, including for the short last piece.
+        digest(&SHA1_FOR_LEGACY_USE_ONLY, piece).as_ref() == self.hashes[index as usize]
+    }
+
+    /// Validate a local seed before advertising any of its pieces.
+    pub fn verify(&self, file: &mut File) -> io::Result<Verified<'a>> {
+        let stat = file.metadata()?;
+        if !stat.is_file() || stat.len() != self.length {
+            return Err(invalid("unexpected seed size"));
+        }
+        file.rewind()?;
+        let mut bytes = vec![0; self.length as usize];
+        file.read_exact(&mut bytes)?;
+        for (index, piece) in bytes.chunks(self.piece_size as usize).enumerate() {
+            if !self.matches(index as u32, piece) {
+                return Err(invalid("seed piece checksum mismatch"));
+            }
+        }
+        Ok(Verified { meta: *self, bytes })
+    }
+
+    /// Download into a new, empty, readable and writable file. On error the
+    /// caller owns the incomplete file. Only a successful result can seed.
+    pub fn download(&self, seed: SocketAddr, file: &mut File) -> io::Result<Verified<'a>> {
+        let stat = file.metadata()?;
+        if !stat.is_file() || stat.len() != 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "expected an empty file",
+            ));
+        }
+        let mut peer = Connection::connect(seed, self)?;
+        peer.interested()?;
+        let mut bytes = vec![0; self.length as usize];
+        let mut frame = vec![0; FRAME_CAPACITY];
+        let mut offset = 0;
+        for index in 0..self.hashes.len() as u32 {
+            let end = offset + self.piece_len(index)? as usize;
+            self.fetch_piece(&mut peer, index, file, &mut bytes[offset..end], &mut frame)?;
+            // The sender may already have left after the last block. Its
+            // disconnect cannot invalidate a complete, verified local copy.
+            let announcement = peer.announce(index);
+            if end < bytes.len() {
+                announcement?;
+            }
+            offset = end;
+        }
+        Ok(Verified { meta: *self, bytes })
+    }
+
+    fn fetch_piece(
+        &self,
+        peer: &mut Connection,
+        index: u32,
+        file: &mut File,
+        snapshot: &mut [u8],
+        frame: &mut [u8],
+    ) -> io::Result<()> {
+        let len = snapshot.len() as u32;
+        let mut piece = Piece::new(1, index, len, len).map_err(|_| invalid("invalid piece"))?;
+        let mut pending = Vec::<Request>::with_capacity(WINDOW);
+        let mut requested_end = 0;
+        loop {
+            while peer.can_request(index) && pending.len() < WINDOW {
+                // This one-peer experiment aborts the whole run on timeout.
+                let Some(req) = piece.request(PEER, codec::TRANSFER_LIMIT.as_millis() as u64)
+                else {
+                    break;
+                };
+                let b = req.block;
+                peer.request(b)?;
+                requested_end = requested_end.max(b.begin + b.len);
+                pending.push(req);
+            }
+            match peer.receive(self, frame)? {
+                Event::Choke => {
+                    piece.disconnect(PEER);
+                    pending.clear();
+                }
+                Event::Block(b, data) => {
+                    let Some(slot) = pending.iter().position(|req| req.block == b) else {
+                        // Late replies to a previous piece or a pre-choke
+                        // request must not be written or counted twice.
+                        let end = self.piece_len(b.index)?;
+                        if b.begin.is_multiple_of(BLOCK_SIZE)
+                            && b.len == BLOCK_SIZE.min(end - b.begin)
+                            && (b.index < index
+                                || (b.index == index && b.begin + b.len <= requested_end))
+                        {
+                            continue;
+                        }
+                        return Err(invalid("unsolicited piece block"));
+                    };
+                    let req = pending.swap_remove(slot);
+                    if !piece.receive(req, b) {
+                        return Err(invalid("stale block reservation"));
+                    }
+                    file.seek(SeekFrom::Start(self.offset(b) as u64))
+                        .and_then(|_| file.write_all(data))
+                        .inspect_err(|_| {
+                            piece.write_failed(req);
+                        })?;
+                    if let Some(check) = piece.written(req) {
+                        file.seek(SeekFrom::Start(
+                            u64::from(index) * u64::from(self.piece_size),
+                        ))
+                        .and_then(|_| file.read_exact(snapshot))
+                        .inspect_err(|_| {
+                            piece.check_failed(check);
+                        })?;
+                        if !piece.checked(check, self.matches(index, snapshot))
+                            || !piece.verified()
+                            || piece.progress() != len
+                        {
+                            return Err(invalid("downloaded piece checksum mismatch"));
+                        }
+                        return Ok(());
+                    }
+                }
+                Event::Request(_) => return Err(invalid("request from a choked peer")),
+                Event::Closed => {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "seed disconnected",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Verified<'_> {
+    /// Answer requests from a single accepted loopback connection until
+    /// disinterest or disconnect. Returns payload bytes sent, including repeats.
+    pub fn serve_one(&self, stream: TcpStream) -> io::Result<u64> {
+        let mut peer = Connection::accept(stream, &self.meta)?;
+        peer.advertise_seed()?;
+        let mut frame = vec![0; FRAME_CAPACITY];
+        let mut sent = 0;
+        let mut unchoked = false;
+        loop {
+            match peer.receive(&self.meta, &mut frame)? {
+                Event::Interested if !unchoked => {
+                    peer.unchoke()?;
+                    unchoked = true;
+                }
+                Event::Request(b) if unchoked => {
+                    let start = self.meta.offset(b);
+                    let block = &self.bytes[start..start + b.len as usize];
+                    peer.send_block(b, block)?;
+                    sent += u64::from(b.len);
+                }
+                Event::Request(_) => return Err(invalid("request before unchoke")),
+                Event::NotInterested | Event::Closed => return Ok(sent),
+                Event::Block(..) => return Err(invalid("unsolicited data from downloader")),
+                _ => {}
+            }
+        }
+    }
+}

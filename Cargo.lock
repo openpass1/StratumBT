@@ -5426,7 +5426,7 @@ dependencies = [
 
 [[package]]
 name = "shardis"
-version = "0.2.0-alpha.4"
+version = "0.2.0-alpha.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5446,13 +5446,33 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shardis-libtorrent",
  "slint",
  "slint-build",
  "stratum-core",
  "tempfile",
  "tokio",
  "winapi-util",
+ "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "shardis-engine"
+version = "0.2.0-alpha.5"
+dependencies = [
+ "ring",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "shardis-libtorrent"
+version = "0.2.0-alpha.5"
+dependencies = [
+ "anyhow",
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]
@@ -5828,7 +5848,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stratum-core"
-version = "0.2.0-alpha.4"
+version = "0.2.0-alpha.5"
 dependencies = [
  "rusqlite",
  "serde",

@@ -1,5 +1,4 @@
-//! One independently releasable file per entry, including boundary scratch
-//! files. Keep rqbit's sparse-file and vectored I/O during the download.
+//! Shared stop and completion contract. Each engine controls its own handles.
 use std::{
     fs::File,
     io::IoSlice,
@@ -17,6 +16,13 @@ use librqbit::{
 };
 
 use crate::files::{Stamp, read_stamp};
+
+pub(crate) trait HandleControl: Send + Sync {
+    fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()>;
+    fn close(&self);
+}
+
+pub(crate) type Handles = Arc<dyn HandleControl>;
 
 struct Slot {
     path: PathBuf,
@@ -46,13 +52,13 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Handles(Arc<RwLock<Vec<Option<Slot>>>>);
+#[derive(Default)]
+pub(crate) struct RqbitHandles(RwLock<Vec<Option<Slot>>>);
 
-impl Handles {
-    pub fn finish_verified(&self, finished: bool, progress: &[u64]) {
+impl HandleControl for RqbitHandles {
+    fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()> {
         if !finished && progress.is_empty() {
-            return;
+            return Ok(());
         }
         let mut slots = self.0.write().unwrap();
         for (i, slot) in slots.iter_mut().enumerate() {
@@ -64,19 +70,20 @@ impl Handles {
                 // Keep the original file ID, but record its verified length
                 // and timestamp to reject in-place edits on subsequent reads.
                 slot.writer = None;
-                if let Ok(metadata) = slot.path.metadata() {
-                    let _ = slot.expected.update_after_write(&metadata);
-                }
+                slot.expected.update_after_write(&slot.path.metadata()?)?;
             }
         }
+        Ok(())
     }
 
-    pub fn close(&self) {
+    fn close(&self) {
         self.0.write().unwrap().clear();
     }
+}
 
+impl RqbitHandles {
     pub fn open(
-        &self,
+        self: &Arc<Self>,
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
         paths: Vec<Option<(PathBuf, Stamp)>>,
@@ -117,7 +124,7 @@ impl Handles {
 
 // take() transfers the storage to the next rqbit state. Old tasks can no
 // longer access the files, even if they still hold a reference to that state.
-struct Storage(RwLock<Option<Handles>>);
+struct Storage(RwLock<Option<Arc<RqbitHandles>>>);
 
 impl Storage {
     fn with<T>(&self, id: usize, f: impl FnOnce(&Slot) -> Result<T>) -> Result<T> {

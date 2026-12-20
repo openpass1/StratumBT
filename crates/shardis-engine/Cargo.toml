@@ -1,0 +1,16 @@
+[package]
+name = "shardis-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Shardis experimental BitTorrent v1 engine"
+
+[lints]
+workspace = true
+
+[dependencies]
+ring = "0.17"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

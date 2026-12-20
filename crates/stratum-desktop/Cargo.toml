@@ -10,6 +10,7 @@ description = "Shardis desktop client"
 unsafe_code = "deny"
 
 [dependencies]
+shardis-libtorrent = { path = "../shardis-libtorrent" }
 stratum-core = { path = "../stratum-core" }
 anyhow = "1"
 arboard = { version = "3", default-features = false }
@@ -30,6 +31,7 @@ slint = { version = "=1.19.1", default-features = false, features = ["std", "bac
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_WindowsProgramming"] }
 restart-manager = "0.1.0"
 winapi-util = "0.1"
 slint = { version = "=1.19.1", default-features = false, features = ["system-tray"] }
