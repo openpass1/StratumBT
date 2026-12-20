@@ -9,7 +9,7 @@ permissions:
 jobs:
   package:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v6
         with:
@@ -24,6 +24,7 @@ jobs:
             throw 'Tag must match v<Cargo version> without build metadata'
           }
           "VERSION=$version" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/libtorrent
       - run: cargo +stable build -p shardis --locked --release
       - name: Prepare a draft for manual review and publication
         shell: pwsh
