@@ -256,7 +256,7 @@ impl State {
     pub fn disconnect(&self, addr: SocketAddr) {
         self.latest.lock().unwrap().uploads.remove(&addr);
     }
-    pub fn upload(&self, addr: SocketAddr, bytes: u32) -> io::Result<()> {
+    pub fn reserve(&self, bytes: u32) -> io::Result<()> {
         loop {
             if self.stopped() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -270,11 +270,13 @@ impl State {
             drop(up);
             thread::sleep(wait.min(Duration::from_millis(20)));
         }
+        Ok(())
+    }
+    pub fn sent(&self, addr: SocketAddr, bytes: u32) {
         self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
         if let Some(sent) = self.latest.lock().unwrap().uploads.get_mut(&addr) {
             *sent += u64::from(bytes);
         }
-        Ok(())
     }
 }
 
@@ -296,6 +298,13 @@ impl Monitor for State {
         }
         list.rotate_left(count);
         result
+    }
+    fn allows_candidate(&self, addr: SocketAddr) -> bool {
+        self.quarantine
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .is_none_or(|until| *until <= Instant::now())
     }
     fn corrupt(&self, source: SocketAddr) {
         let mut bad = self.quarantine.lock().unwrap();
@@ -347,11 +356,16 @@ fn jobs_share_limits_and_changes_clear_only_the_changed_budget() {
     assert!(b.can_request());
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
     limits.set(None, NonZeroU32::new(1024));
-    b.upload(addr, 16384).unwrap();
+    b.reserve(16384).unwrap();
+    assert_eq!(b.snapshot().unwrap().uploaded_bytes, 0);
+    b.connect(addr);
+    b.sent(addr, 16384);
+    assert_eq!(b.connected()[0].uploaded, 16384);
+    assert_eq!(b.snapshot().unwrap().uploaded_bytes, 16384);
     assert!(!a.limits.up.lock().unwrap().wait().is_zero());
     a.stop.store(true, Ordering::Release);
     assert_eq!(
-        a.upload(addr, 32).unwrap_err().kind(),
+        a.reserve(32).unwrap_err().kind(),
         io::ErrorKind::Interrupted
     );
 }
@@ -388,6 +402,7 @@ fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
     assert!(state.activity.swap(false, Ordering::AcqRel));
     state.corrupt(peers[0]);
     assert_eq!(state.candidates(), peers[1..]);
+    assert!(!state.allows_candidate(peers[0]));
     state.downloaded(block);
     assert!(!state.activity.load(Ordering::Acquire));
     state.downloaded(Block {

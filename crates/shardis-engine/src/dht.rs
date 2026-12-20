@@ -310,7 +310,9 @@ fn routers(scope: Scope, deadline: Instant, stop: &AtomicBool) -> io::Result<Vec
         if budget.is_zero() {
             break;
         }
-        if let Ok(addresses) = scope.resolve(host, 6881, budget.min(Duration::from_millis(500))) {
+        if let Ok(addresses) =
+            scope.resolve_with_stop(host, 6881, budget.min(Duration::from_millis(500)), stop)
+        {
             nodes.extend(addresses.into_iter().filter(|&a| scope.allows(a)).take(4));
         }
     }

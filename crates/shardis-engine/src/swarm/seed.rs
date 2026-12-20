@@ -4,7 +4,10 @@
 use std::{io, net::TcpStream, time::Duration};
 
 use super::{FileIo, Layout, Part, Storage, V1, invalid};
-use crate::network::Scope;
+use crate::{
+    network::Scope,
+    wire::{UploadEvent, codec::Connection},
+};
 
 // Protocol violations and damaged files can both be InvalidData. Preserve
 // the original kind for existing callers and tag only local source failures.
@@ -95,6 +98,7 @@ impl DiskVerified<'_> {
                 Storage::new(self.meta.length, parts)?.read(offset, piece)
             },
             reserve,
+            |_| {},
         )
     }
 
@@ -109,6 +113,21 @@ impl DiskVerified<'_> {
         io: &dyn FileIo,
         reserve: impl FnMut(u32) -> io::Result<()>,
     ) -> io::Result<u64> {
+        self.serve_storage_observed(stream, layout, io, reserve, |_| {})
+    }
+
+    /// Like [`Self::serve_storage`], reporting a completed handshake and
+    /// each successful block write separately from bandwidth reservations.
+    /// A rejected handshake, failed write or interrupted reservation earns
+    /// no payload credit.
+    pub fn serve_storage_observed(
+        &self,
+        stream: TcpStream,
+        layout: &Layout,
+        io: &dyn FileIo,
+        reserve: impl FnMut(u32) -> io::Result<()>,
+        observe: impl FnMut(UploadEvent),
+    ) -> io::Result<u64> {
         if !matches!(&self.layout, Source::Host(original) if original == layout) {
             return Err(source_error(invalid("seed file layout changed")));
         }
@@ -119,6 +138,7 @@ impl DiskVerified<'_> {
             stream,
             |offset, piece| layout.read(io, offset, piece),
             reserve,
+            observe,
         )
     }
 
@@ -127,29 +147,30 @@ impl DiskVerified<'_> {
         stream: TcpStream,
         mut load: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
+        observe: impl FnMut(UploadEvent),
     ) -> io::Result<u64> {
         let mut cached = None;
         let mut piece = Vec::new();
-        self.meta.serve(
+        let peer = Connection::accept(
             stream,
-            &self.have,
+            &self.meta,
             self.upload_timeout,
             self.scope,
             self.peer_id,
-            |peer, block| {
-                if cached != Some(block.index) {
-                    piece.resize(self.meta.piece_len(block.index)? as usize, 0);
-                    load(self.meta.piece_offset(block.index), &mut piece).map_err(source_error)?;
-                    if !self.meta.matches(block.index, &piece) {
-                        return Err(source_error(invalid("seed piece checksum mismatch")));
-                    }
-                    cached = Some(block.index);
+        )?;
+        self.meta.serve(peer, &self.have, observe, |peer, block| {
+            if cached != Some(block.index) {
+                piece.resize(self.meta.piece_len(block.index)? as usize, 0);
+                load(self.meta.piece_offset(block.index), &mut piece).map_err(source_error)?;
+                if !self.meta.matches(block.index, &piece) {
+                    return Err(source_error(invalid("seed piece checksum mismatch")));
                 }
-                let begin = block.begin as usize;
-                reserve(block.len)?;
-                peer.send_block(block, &piece[begin..begin + block.len as usize])
-            },
-        )
+                cached = Some(block.index);
+            }
+            let begin = block.begin as usize;
+            reserve(block.len)?;
+            peer.send_block(block, &piece[begin..begin + block.len as usize])
+        })
     }
 }
 
@@ -179,12 +200,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn incoming_connections_reuse_the_announced_peer_id() -> io::Result<()> {
+    fn fixture() -> io::Result<TorrentFile> {
         let mut bytes = b"d4:infod6:lengthi3e4:name3:abc12:piece lengthi16384e6:pieces20:".to_vec();
         bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
         bytes.extend_from_slice(b"ee");
-        let torrent = TorrentFile::parse(&bytes)?;
+        TorrentFile::parse(&bytes)
+    }
+
+    #[test]
+    fn incoming_connections_reuse_the_announced_peer_id() -> io::Result<()> {
+        let torrent = fixture()?;
         let meta = torrent.info.torrent()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = listener.local_addr()?;
@@ -212,7 +237,22 @@ mod tests {
                 peer.write_all(&codec::Geometry::from(&meta).handshake(Some(remote))?)?;
                 peer.shutdown(Shutdown::Write)?;
                 let result = match &seed.layout {
-                    Source::Host(_) => seed.serve_storage(socket, &layout, &disk, |_| Ok(())),
+                    Source::Host(_) => {
+                        let mut events = Vec::new();
+                        let result = seed.serve_storage_observed(
+                            socket,
+                            &layout,
+                            &disk,
+                            |_| Ok(()),
+                            |event| events.push(event),
+                        );
+                        if remote == announced {
+                            assert!(events.is_empty());
+                        } else {
+                            assert_eq!(events, [UploadEvent::Connected]);
+                        }
+                        result
+                    }
                     Source::Files(_) => seed.serve_one(socket, || panic!("no block requested")),
                 };
                 if remote == announced {
@@ -230,11 +270,69 @@ mod tests {
     }
 
     #[test]
+    fn upload_credits_only_complete_block_writes() -> io::Result<()> {
+        let torrent = fixture()?;
+        let meta = torrent.info.torrent()?;
+        let layout = Layout::new(&torrent.info, &[(0, 3)], &[])?;
+        let disk = Disk(Some(b"abc"));
+        let seed = meta
+            .check_storage(&layout, &disk, &SwarmOptions::default(), |_| {})?
+            .verified;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let timeout = Duration::from_secs(3);
+        for fail_second in [true, false] {
+            let mut peer = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
+            let (socket, _) = listener.accept()?;
+            let control = socket.try_clone()?;
+            peer.set_write_timeout(Some(timeout))?;
+            peer.write_all(&codec::Geometry::from(&meta).handshake(Some([42; 20]))?)?;
+            peer.write_all(codec::INTERESTED)?;
+            for (begin, len) in [(0, 1), (1, 2)] {
+                peer.write_all(&codec::request(Block {
+                    index: 0,
+                    begin,
+                    len,
+                }))?;
+            }
+            peer.shutdown(Shutdown::Write)?;
+            let mut reserved = 0;
+            let mut events = Vec::new();
+            let result = seed.serve_storage_observed(
+                socket,
+                &layout,
+                &disk,
+                |bytes| {
+                    reserved += bytes;
+                    if fail_second && reserved == 3 {
+                        // Fail the write after granting the second reservation.
+                        control.shutdown(Shutdown::Write)?;
+                    }
+                    Ok(())
+                },
+                |event| events.push(event),
+            );
+            assert_eq!(reserved, 3);
+            if fail_second {
+                assert!(!DiskVerified::is_source_error(&result.unwrap_err()));
+                assert_eq!(events, [UploadEvent::Connected, UploadEvent::Sent(1)]);
+            } else {
+                assert_eq!(result?, 3);
+                assert_eq!(
+                    events,
+                    [
+                        UploadEvent::Connected,
+                        UploadEvent::Sent(1),
+                        UploadEvent::Sent(2)
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_data_failures_are_distinct_from_peer_and_budget_errors() -> io::Result<()> {
-        let mut bytes = b"d4:infod6:lengthi3e4:name3:abc12:piece lengthi16384e6:pieces20:".to_vec();
-        bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
-        bytes.extend_from_slice(b"ee");
-        let torrent = TorrentFile::parse(&bytes)?;
+        let torrent = fixture()?;
         let meta = torrent.info.torrent()?;
         let layout = Layout::new(&torrent.info, &[(0, 3)], &[])?;
         let seed = meta

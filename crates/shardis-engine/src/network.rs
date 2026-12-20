@@ -202,6 +202,9 @@ pub trait Monitor: Send + Sync {
     }
     fn requested(&self, _bytes: u32) {}
     fn downloaded(&self, _block: crate::pieces::Block) {}
+    fn allows_candidate(&self, _addr: SocketAddr) -> bool {
+        true
+    }
     fn corrupt(&self, _source: SocketAddr) {}
 }
 #[derive(Clone, Copy, Debug)]

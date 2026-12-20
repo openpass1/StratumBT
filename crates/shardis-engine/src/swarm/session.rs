@@ -105,6 +105,11 @@ impl<'a> Session<'a> {
                 break;
             }
             if self.network.scope.allows(addr)
+                && self
+                    .network
+                    .monitor
+                    .as_ref()
+                    .is_none_or(|m| m.allows_candidate(addr))
                 && !self.stats.addresses.iter().any(|old| {
                     *old == addr
                         || (self.network.scope == network::Scope::Public && old.ip() == addr.ip())

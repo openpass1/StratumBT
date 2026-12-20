@@ -8,7 +8,11 @@ use std::{
     time::Duration,
 };
 
-use shardis_engine::{network::Scope, storage::Layout, wire::DiskVerified};
+use shardis_engine::{
+    network::Scope,
+    storage::Layout,
+    wire::{DiskVerified, UploadEvent},
+};
 
 use super::{State, disk::Disk};
 
@@ -18,14 +22,19 @@ const POLL: Duration = Duration::from_millis(20);
 struct Upload<'scope> {
     addr: SocketAddr,
     socket: TcpStream,
-    worker: ScopedJoinHandle<'scope, ()>,
+    worker: ScopedJoinHandle<'scope, bool>,
 }
 
 impl Upload<'_> {
     fn finish(self, state: &State) -> io::Result<()> {
-        let result = self.worker.join();
-        state.disconnect(self.addr);
-        result.map_err(|_| io::Error::other("Ошибка потока раздачи"))
+        let connected = self
+            .worker
+            .join()
+            .map_err(|_| io::Error::other("Ошибка потока раздачи"))?;
+        if connected {
+            state.disconnect(self.addr);
+        }
+        Ok(())
     }
 }
 
@@ -77,13 +86,20 @@ pub(super) fn serve(
                     let worker = thread::Builder::new()
                         .name("shardis-upload".into())
                         .spawn_scoped(workers, move || {
-                            state.connect(addr);
-                            let result = seed.serve_storage(stream, layout, disk, |bytes| {
-                                if state.stop.load(Ordering::Acquire) {
-                                    return Err(ErrorKind::Interrupted.into());
-                                }
-                                state.upload(addr, bytes)
-                            });
+                            let mut connected = false;
+                            let result = seed.serve_storage_observed(
+                                stream,
+                                layout,
+                                disk,
+                                |bytes| state.reserve(bytes),
+                                |event| match event {
+                                    UploadEvent::Connected => {
+                                        state.connect(addr);
+                                        connected = true;
+                                    }
+                                    UploadEvent::Sent(bytes) => state.sent(addr, bytes),
+                                },
+                            );
                             // Never let a peer's malformed request or socket
                             // failure stop other uploads of valid data.
                             if let Err(error) = result
@@ -95,6 +111,7 @@ pub(super) fn serve(
                                 ));
                                 state.stop.store(true, Ordering::Release);
                             }
+                            connected
                         })?;
                     active.push(Upload {
                         addr,

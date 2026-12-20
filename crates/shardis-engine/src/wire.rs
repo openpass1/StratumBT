@@ -254,6 +254,15 @@ impl<'a> V1<'a> {
     }
 }
 
+/// Incoming peer activity after protocol validation and socket I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UploadEvent {
+    /// Both sides completed the BitTorrent handshake.
+    Connected,
+    /// The complete block frame was written. Count payload bytes only.
+    Sent(u32),
+}
+
 impl Verified<'_> {
     pub fn has_piece(&self, index: u32) -> bool {
         self.have.get(index as usize).copied().unwrap_or(false)
@@ -273,12 +282,17 @@ impl Verified<'_> {
         stream: TcpStream,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
     ) -> io::Result<u64> {
-        self.meta.serve(
+        let peer = Connection::accept(
             stream,
-            &self.have,
+            &self.meta,
             codec::TRANSFER_LIMIT,
             Scope::Loopback,
             None,
+        )?;
+        self.meta.serve(
+            peer,
+            &self.have,
+            |_| {},
             |peer, b| {
                 // Only bounded snapshots can reach this path.
                 let start = self.meta.offset(b) as usize;
@@ -291,17 +305,16 @@ impl Verified<'_> {
 }
 
 impl V1<'_> {
-    // Both serving modes enforce the same handshake, choke and range rules.
+    // Only accepted connections reach this loop. Both serving modes enforce
+    // the same choke and range rules before dispatching to a data source.
     fn serve(
         &self,
-        stream: TcpStream,
+        mut peer: Connection,
         have: &[bool],
-        limit: std::time::Duration,
-        scope: Scope,
-        peer_id: Option<[u8; 20]>,
+        mut observe: impl FnMut(UploadEvent),
         mut send: impl FnMut(&mut Connection, Block) -> io::Result<()>,
     ) -> io::Result<u64> {
-        let mut peer = Connection::accept(stream, self, limit, scope, peer_id)?;
+        observe(UploadEvent::Connected);
         peer.advertise(have)?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
@@ -317,6 +330,7 @@ impl V1<'_> {
                         return Err(invalid("request for an unavailable piece"));
                     }
                     send(&mut peer, b)?;
+                    observe(UploadEvent::Sent(b.len));
                     sent += u64::from(b.len);
                 }
                 Event::Request(_) => return Err(invalid("request before unchoke")),

@@ -782,6 +782,173 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(60), transfer(EngineKind::Rqbit)).await?
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shardis_two_torrents_share_a_live_upload_limit() -> Result<()> {
+        use librqbit_sha1_wrapper::{ISha1, Sha1};
+        use shardis_engine::metainfo::TorrentFile;
+        use std::{
+            io::{Read, Seek},
+            time::Instant,
+        };
+
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("files");
+        fs::create_dir(&root)?;
+        let mut engine = Engine::with_backend(
+            Queue::open(home.path().join("queue.sqlite"))?,
+            Backend::Shardis(shardis::Session::new(true)),
+            home.path().join("profile/torrents"),
+        )?;
+        let mut jobs = Vec::new();
+        for name in ["one", "two"] {
+            let data = vec![name.as_bytes()[0]; 131072];
+            fs::write(root.join(name), &data)?;
+            let mut bytes =
+                format!("d4:infod6:lengthi131072e4:name3:{name}12:piece lengthi131072e6:pieces20:")
+                    .into_bytes();
+            let mut digest = Sha1::new();
+            digest.update(&data);
+            bytes.extend_from_slice(&digest.finish());
+            bytes.extend_from_slice(b"ee");
+            let torrent = TorrentFile::parse(&bytes)?;
+            let preview = crate::metainfo::preview(bytes, vec![], None)?;
+            let plan = engine.plan(&preview, &root, vec![0], false)?;
+            engine.commit(&preview, plan).await?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                engine.tick().await?;
+                let entry = engine
+                    .queue
+                    .entries()
+                    .iter()
+                    .find(|e| e.torrent().key == preview.meta.key)
+                    .unwrap();
+                if let Status::Failed(message) = entry.status() {
+                    anyhow::bail!("{message}");
+                }
+                if entry.status() == Status::Seeding {
+                    let run = entry.run_id().unwrap();
+                    let Running::Shardis(task) = &engine.active[&run].handle else {
+                        unreachable!()
+                    };
+                    jobs.push((task.address, torrent, data));
+                    break;
+                }
+                ensure!(Instant::now() < deadline, "seed did not start");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        let mut settings = engine.queue.settings().clone();
+        settings.upload = stratum_core::UploadLimit::Mbps(NonZeroU32::new(1).unwrap());
+        engine.apply(Input::Configure(settings)).await?;
+        let transfer = |(addr, torrent, data): (SocketAddr, TorrentFile, Vec<u8>)| {
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut file = tempfile::tempfile()?;
+                torrent.info.torrent()?.download(addr, &mut file)?;
+                file.rewind()?;
+                let mut saved = Vec::new();
+                file.read_to_end(&mut saved)?;
+                ensure!(data == saved, "corrupt file");
+                Ok(())
+            })
+        };
+        let start = Instant::now();
+        let a = transfer(jobs.pop().unwrap());
+        let b = transfer(jobs.pop().unwrap());
+        let (first, second) = tokio::join!(a, b);
+        first??;
+        second??;
+        // The first of sixteen blocks can start immediately. At 125,000
+        // bytes/s the other fifteen must take at least 1.966 seconds.
+        assert!(start.elapsed() >= Duration::from_millis(1900));
+        // A receiving thread can finish between write_all and the seeder's
+        // accounting callback. Let the next UI tick observe both completions.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            engine.tick().await?;
+            let sent = engine
+                .active
+                .values()
+                .map(|a| a.latest.as_ref().unwrap().uploaded_bytes)
+                .sum::<u64>();
+            if sent == 262144 {
+                break;
+            }
+            ensure!(
+                sent < 262144 && Instant::now() < deadline,
+                "unexpected upload count {sent}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        engine.shutdown().await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shardis_rejects_mismatched_paths_and_stops_serving_changed_bytes() -> Result<()> {
+        use librqbit_sha1_wrapper::{ISha1, Sha1};
+        use std::{io::Write, net::TcpStream};
+        let home = tempfile::tempdir()?;
+        let cache = home.path().join("profile/torrents");
+        let target = home.path().join("downloads");
+        fs::create_dir(&target)?;
+        let mut engine = Engine::with_backend(
+            Queue::open(home.path().join("queue.sqlite"))?,
+            Backend::Shardis(shardis::Session::new(true)),
+            cache.clone(),
+        )?;
+        let mut bytes = b"d4:infod6:lengthi3e4:name3:abc12:piece lengthi16384e6:pieces20:".to_vec();
+        let mut piece = Sha1::new();
+        piece.update(b"abc");
+        bytes.extend_from_slice(&piece.finish());
+        bytes.extend_from_slice(b"ee");
+        let hash = shardis_engine::metainfo::TorrentFile::parse(&bytes)?.hash;
+        let mut wrong = crate::metainfo::preview(bytes.clone(), vec![], None)?;
+        Arc::get_mut(&mut wrong.meta).unwrap().files[0].name = "xyz".into();
+        let plan = engine.plan(&wrong, &target, vec![0], false)?;
+        assert!(engine.commit(&wrong, plan).await.is_err());
+        assert!(!cache.exists() && !target.join("xyz").exists());
+
+        let path = target.join("abc");
+        fs::write(&path, b"abc")?;
+        let preview = crate::metainfo::preview(bytes, vec![], None)?;
+        let plan = engine.plan(&preview, &target, vec![0], false)?;
+        engine.commit(&preview, plan).await?;
+        tokio::time::timeout(Duration::from_secs(8), wait_for_seed(&mut engine)).await??;
+        assert_available(&path)?;
+        let addr = listen_addr(&engine);
+        // Keep a second connection in a partial handshake. It must not be
+        // counted as a peer, and cannot keep the seeder alive after failure.
+        let _quiet = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let run = engine.queue.entries()[0].run_id().unwrap();
+        assert!(engine.connected_peers(run)?.is_empty());
+        fs::write(&path, b"bad")?;
+        let mut peer = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        peer.set_write_timeout(Some(Duration::from_secs(2)))?;
+        peer.write_all(b"\x13BitTorrent protocol\0\0\0\0\0\0\0\0")?;
+        peer.write_all(&hash)?;
+        peer.write_all(&[42; 20])?;
+        peer.write_all(&[
+            0, 0, 0, 1, 2, 0, 0, 0, 13, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+        ])?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                engine.tick().await?;
+                if let Status::Failed(message) = engine.queue.entries()[0].status() {
+                    ensure!(message.contains("проверить файлы"), "{message}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(engine.active.is_empty());
+        assert_available(&path)?;
+        assert_eq!(fs::read(path)?, b"bad");
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn shardis_swarm() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(90), transfer(EngineKind::Shardis)).await?

@@ -50,7 +50,6 @@ struct Source {
     due: Instant,
     tried: bool,
     started: bool,
-    completed: bool,
     failures: u8,
     report: Option<(Instant, Totals)>,
 }
@@ -62,14 +61,17 @@ impl Source {
             due: now,
             tried: false,
             started: false,
-            completed: false,
             failures: 0,
             report: None,
         }
     }
 
-    fn event(&self, now: Instant, finished: bool) -> Option<Event> {
-        if self.started && finished && !self.completed {
+    fn preferred(&self) -> bool {
+        self.started && self.failures == 0
+    }
+
+    fn event(&self, now: Instant, completion_pending: bool) -> Option<Event> {
+        if self.started && completion_pending {
             Some(Event::Completed)
         } else if now < self.due {
             None
@@ -107,6 +109,23 @@ impl Source {
         self.due = self.due.max(now + Duration::from_secs(seconds));
         self.failures = self.failures.saturating_add(1);
     }
+}
+
+// Keep the successful endpoint at the front for every event. Waiting for
+// its interval is not a failure. Only advance after an actual error, skipping
+// endpoints whose retry delay has not elapsed.
+fn next_tracker(
+    sources: &mut [Source],
+    now: Instant,
+    completion_pending: bool,
+) -> Option<(&mut Source, Event)> {
+    if !sources.first()?.preferred() {
+        let next = sources.iter().position(|source| source.due <= now)?;
+        sources.rotate_left(next);
+    }
+    let active = sources.first_mut()?;
+    let event = active.event(now, completion_pending)?;
+    Some((active, event))
 }
 
 fn totals(sources: &[Source], now: Instant) -> Totals {
@@ -152,21 +171,19 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
         start + POLL
     };
     let mut had_left = false;
+    let mut completed = false;
     let mut previous = None;
     while !state.stop.load(Ordering::Acquire) {
         let now = Instant::now();
         counters(&mut request, state);
         had_left |= request.left > 0;
-        let finished = had_left && request.left == 0;
+        let completion_pending = had_left && request.left == 0 && !completed;
         let current = totals(&sources, now);
         if previous != Some(current) {
             state.totals(current);
             previous = Some(current);
         }
-        let next = sources
-            .iter_mut()
-            .filter_map(|s| s.event(now, finished).map(|event| (s, event)))
-            .min_by_key(|(s, event)| (*event != Event::Completed, s.due));
+        let next = next_tracker(&mut sources, now, completion_pending);
         // DHT only provides outbound candidates. The current seeder accepts
         // incoming requests on IPv4 and never advertises a dual-stack port.
         let query_dht = scope == Scope::Public && request.left > 0 && now >= dht_at;
@@ -184,8 +201,6 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
             } else if let Some((source, event)) = next {
                 request.event = event;
                 source.tried = true;
-                // A lost reply must not keep emitting completion events.
-                source.completed |= event == Event::Completed;
                 match tracker::announce_in_with_stop(
                     scope,
                     &torrent.trackers[source.index],
@@ -195,6 +210,7 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
                 ) {
                     Ok(reply) => {
                         source.success(Instant::now(), scope, &reply);
+                        completed |= event == Event::Completed;
                         state.extend(&reply.peers);
                     }
                     Err(_) => source.failure(Instant::now()),
@@ -206,8 +222,8 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
         }
     }
     counters(&mut request, state);
-    let finished = had_left && request.left == 0;
-    finish(scope, torrent, &mut request, sources, finished);
+    let completion_pending = had_left && request.left == 0 && !completed;
+    finish(scope, torrent, &mut request, sources, completion_pending);
 }
 
 fn finish(
@@ -215,17 +231,17 @@ fn finish(
     torrent: &TorrentFile,
     request: &mut Announce,
     mut sources: Vec<Source>,
-    finished: bool,
+    completion_pending: bool,
 ) {
     // One deadline for the entire shutdown, even with 32 silent trackers.
     // Prioritize confirmed sessions and account for a final write racing Stop.
     let deadline = Instant::now() + STOP_BUDGET;
-    sources.sort_by_key(|s| !s.started);
     let mut events = Vec::new();
+    if completion_pending && let Some(active) = sources.first().filter(|s| s.preferred()) {
+        events.push((active.index, Event::Completed));
+    }
+    sources.sort_by_key(|s| !s.started);
     for source in sources.into_iter().filter(|s| s.tried) {
-        if source.started && finished && !source.completed {
-            events.push((source.index, Event::Completed));
-        }
         events.push((source.index, Event::Stopped));
     }
     request.num_want = 0;
@@ -252,6 +268,11 @@ fn finish(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead, BufReader, ErrorKind, Write},
+        net::{Ipv4Addr, TcpListener},
+    };
+
     use super::*;
 
     fn report(interval: u64, complete: Option<u32>, incomplete: Option<u32>) -> Reply {
@@ -279,13 +300,105 @@ mod tests {
         source.success(now, Scope::Public, &report(1, None, None));
         assert_eq!(source.event(now, false), None);
         assert_eq!(source.event(now, true), Some(Event::Completed));
-        source.completed = true;
         source.success(now, Scope::Public, &report(900, None, None));
-        assert_eq!(source.event(now, true), None);
+        assert_eq!(source.event(now, false), None);
         assert_eq!(
-            source.event(now + Duration::from_secs(900), true),
+            source.event(now + Duration::from_secs(900), false),
             Some(Event::None)
         );
+    }
+
+    #[test]
+    fn a_recovered_primary_does_not_displace_a_working_fallback() {
+        let now = Instant::now();
+        let mut sources = [Source::new(0, now), Source::new(1, now)];
+        sources[0].failure(now);
+        let (second, event) = next_tracker(&mut sources, now, false).unwrap();
+        assert_eq!((second.index, event), (1, Event::Started));
+        second.success(now, Scope::Public, &report(300, None, None));
+        let later = now + Duration::from_secs(90);
+        assert!(next_tracker(&mut sources, later, false).is_none());
+        let (selected, event) = next_tracker(&mut sources, later, true).unwrap();
+        assert_eq!((selected.index, event), (1, Event::Completed));
+        selected.failure(later);
+        let (primary, event) = next_tracker(&mut sources, later, true).unwrap();
+        assert_eq!((primary.index, event), (0, Event::Started));
+    }
+
+    #[test]
+    fn loopback_tracker_fails_over_and_stops_only_contacted_endpoints() {
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut torrent = TorrentFile::parse(
+            b"d4:infod4:name1:x6:lengthi8e12:piece lengthi16384e6:pieces20:12345678901234567890ee",
+        )
+        .unwrap();
+        for path in ["first", "second", "unused"] {
+            let url = format!("http://{}/{path}", server.local_addr().unwrap());
+            torrent.trackers.push(url.parse().unwrap());
+        }
+        let state = State::new(Scope::Loopback, Default::default(), 8);
+        let request =
+            Announce::new(torrent.hash, listener.local_addr().unwrap().port(), 8).unwrap();
+        let exchange = |path: &str, event: Option<&str>, left: &str, count: Option<u32>| {
+            let end = Instant::now() + REQUEST_TIMEOUT;
+            let mut socket = loop {
+                match server.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("missing tracker request for {path}: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+            let mut lines = BufReader::new(&socket).lines();
+            let line = lines.next().unwrap().unwrap();
+            let target = line.split_whitespace().nth(1).unwrap();
+            let (endpoint, query) = target.split_once('?').unwrap();
+            let field = |key| query.split('&').find_map(|p| p.strip_prefix(key));
+            assert_eq!(endpoint, path);
+            assert_eq!(field("event="), event);
+            assert_eq!(field("left="), Some(left));
+            assert!(lines.any(|l| l.unwrap().is_empty()));
+            let body = match count {
+                Some(n) => {
+                    // Only the primary needs a short interval. Completion
+                    // must reach the fallback without waiting five minutes.
+                    let interval = if path == "/first" { 1 } else { 300 };
+                    format!("d8:completei{n}e8:intervali{interval}e5:peers0:e")
+                }
+                None => "d14:failure reason4:busye".to_owned(),
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        };
+        thread::scope(|threads| {
+            // Drop this before joining the worker, even if an assertion fails.
+            let stop = super::super::Cancel(state.stop.clone());
+            threads.spawn(|| discover(Scope::Loopback, &torrent, request, &state));
+            exchange("/first", Some("started"), "8", Some(1));
+            exchange("/first", None, "8", None);
+            exchange("/second", Some("started"), "8", Some(2));
+            state.downloaded.store(8, Ordering::Release);
+            state.left.store(0, Ordering::Release);
+            exchange("/second", Some("completed"), "0", Some(3));
+            let deadline = Instant::now() + REQUEST_TIMEOUT;
+            while state.snapshot().unwrap().totals.seeds != Some(3) {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(stop);
+            exchange("/second", Some("stopped"), "0", Some(3));
+            exchange("/first", Some("stopped"), "0", Some(1));
+        });
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
     #[test]
