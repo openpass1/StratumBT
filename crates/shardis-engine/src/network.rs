@@ -132,7 +132,7 @@ impl Scope {
             }
         }
         PENDING
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 16).then_some(n + 1)
             })
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "resolver busy"))?;
