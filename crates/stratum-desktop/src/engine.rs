@@ -123,11 +123,7 @@ impl Engine {
     fn sync_limits(&mut self) -> Result<()> {
         // Both uploads from incomplete files and seeds consume the same
         // session budget. Prefer the slowest active volume in automatic mode.
-        let all_ssd = if self.active.is_empty() {
-            self.default_ssd
-        } else {
-            self.active.values().all(|a| a.ssd)
-        };
+        let all_ssd = crate::drive::all_ssd(self.default_ssd, self.active.values().map(|a| a.ssd));
         let settings = self.queue.settings();
         let limits = Limits {
             download: bps(settings.download_kib_per_sec),

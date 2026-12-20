@@ -147,7 +147,7 @@ fn invalid_limits_are_rejected_and_legacy_rates_cannot_overflow() {
     assert_eq!(legacy.upload, UploadLimit::LegacyKib(NonZeroU32::MAX));
     assert_eq!(
         legacy.upload.bytes_per_second(false),
-        NonZeroU32::new(i32::MAX as u32)
+        NonZeroU32::new(i32::MAX as u32 - 1)
     );
 
     let dir = tempfile::tempdir().unwrap();

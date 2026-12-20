@@ -3,6 +3,26 @@
 //! media and failed queries keep the conservative budget.
 use std::path::Path;
 
+/// An idle session reflects the default folder. Once any transfer starts,
+/// its actual destination takes precedence over that preference.
+pub(crate) fn all_ssd(default_ssd: bool, mut active: impl ExactSizeIterator<Item = bool>) -> bool {
+    if active.len() == 0 {
+        default_ssd
+    } else {
+        active.all(|ssd| ssd)
+    }
+}
+
+#[test]
+fn slowest_active_destination_controls_the_shared_limit() {
+    assert!(all_ssd(true, [].into_iter()));
+    assert!(!all_ssd(false, [].into_iter()));
+    assert!(all_ssd(false, [true, true].into_iter()));
+    assert!(!all_ssd(true, [false].into_iter()));
+    assert!(!all_ssd(true, [true, false].into_iter()));
+    assert!(!all_ssd(false, [false, true].into_iter()));
+}
+
 #[cfg(not(windows))]
 pub(crate) fn is_ssd(_path: &Path) -> bool {
     false

@@ -189,7 +189,9 @@ impl Session {
         download_bps: Option<NonZeroU32>,
         upload_bps: Option<NonZeroU32>,
     ) -> Result<()> {
-        let limit = |v: Option<NonZeroU32>| v.map_or(0, |v| v.get().min(i32::MAX as u32) as i32);
+        // libtorrent reserves INT_MAX for its internal unlimited sentinel.
+        let limit =
+            |v: Option<NonZeroU32>| v.map_or(0, |v| v.get().min(i32::MAX as u32 - 1) as i32);
         // SAFETY: the settings call copies both rates, retaining no Rust data.
         ffi::call(|e| unsafe {
             ffi::shardis_lt_limits(

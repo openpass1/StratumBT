@@ -39,7 +39,9 @@ pub enum UploadLimit {
 
 impl UploadLimit {
     const BYTES_PER_MEGABIT: u32 = 1_000_000 / 8;
-    pub const MAX_MBPS: u32 = i32::MAX as u32 / Self::BYTES_PER_MEGABIT;
+    // libtorrent reserves INT_MAX for unlimited internal quota.
+    const MAX_BYTES_PER_SECOND: u32 = i32::MAX as u32 - 1;
+    pub const MAX_MBPS: u32 = Self::MAX_BYTES_PER_SECOND / Self::BYTES_PER_MEGABIT;
 
     /// Unknown or mixed media use the conservative budget. Libtorrent expects
     /// a signed 32-bit rate in bytes/s. Never let a large legacy value wrap.
@@ -50,7 +52,7 @@ impl UploadLimit {
             Self::Mbps(rate) => rate.get().saturating_mul(Self::BYTES_PER_MEGABIT),
             Self::LegacyKib(rate) => rate.get().saturating_mul(1024),
         };
-        NonZeroU32::new(bytes.min(i32::MAX as u32))
+        NonZeroU32::new(bytes.min(Self::MAX_BYTES_PER_SECOND))
     }
 
     fn from_profile<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {

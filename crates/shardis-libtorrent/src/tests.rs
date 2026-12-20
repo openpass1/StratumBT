@@ -93,9 +93,66 @@ fn wait(t: &Torrent, ready: impl Fn(&Stats) -> bool) -> Result<Stats> {
 fn global_limits_are_applied_and_can_be_removed() -> Result<()> {
     let s = Session::new(true)?;
     assert!(version().starts_with("2.0."));
+    let max = i32::MAX as u32 - 1;
+    s.set_limits(Some(NonZeroU32::MAX), Some(NonZeroU32::MAX))?;
+    assert_eq!(s.limits()?, (max, max));
     for (down, up) in [(0, 1_250_000), (40_000, 6_250_000), (0, 0)] {
         s.set_limits(NonZeroU32::new(down), NonZeroU32::new(up))?;
         assert_eq!(s.limits()?, (down, up));
+    }
+    Ok(())
+}
+
+// Exercise the actual TCP stream. Reading the setting back cannot detect
+// peer-class exemptions or a limit accidentally applied per connection.
+#[test]
+#[ignore = "real-time measurement with two TCP peers, takes about a minute"]
+fn shared_upload_budget_on_loopback() -> Result<()> {
+    const BYTES: usize = 24 * 1024 * 1024;
+    let mut meta =
+        b"d4:infod6:lengthi25165824e4:name8:test.bin12:piece lengthi32768e6:pieces15360:".to_vec();
+    let full = parse_hash("0b4b4de5f4beed22520b81f23125caa7fd22e792")?;
+    for _ in 0..BYTES / 32768 {
+        meta.extend(full);
+    }
+    meta.extend(b"ee");
+    let add = |s: &Session, fill: u8, peers: &[SocketAddr]| -> Result<_> {
+        let data = Arc::new(Memory {
+            bytes: Mutex::new(vec![fill; BYTES]),
+            hash: "af2e0055b1e29095a9ac51552cdf9e928605e546",
+            ..Memory::new(fill)
+        });
+        let t = s.add(&meta, &[], peers, data.clone())?;
+        let ready = wait(&t, |stat| !stat.checking)?;
+        assert!(ready.paused);
+        assert_eq!(ready.finished, fill == 15);
+        Ok((t, data))
+    };
+    for mbps in [10, 50, 0] {
+        let seed = Session::new(true)?;
+        seed.set_limits(None, NonZeroU32::new(mbps * 125_000))?;
+        let (source, original) = add(&seed, 15, &[])?;
+        source.resume()?;
+        let peers = [SocketAddr::from(([127, 0, 0, 1], seed.listen_port()))];
+        let (a, first) = add(&Session::new(true)?, 0, &peers)?;
+        let (b, second) = add(&Session::new(true)?, 0, &peers)?;
+        let start = Instant::now();
+        a.resume()?;
+        b.resume()?;
+        while !a.stats()?.finished || !b.stats()?.finished {
+            ensure!(
+                start.elapsed() < Duration::from_secs(120),
+                "transfer stalled"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rate = (BYTES * 2 * 8) as f64 / start.elapsed().as_secs_f64() / 1e6;
+        println!("limit {mbps} Mbit/s, aggregate {rate:.2} Mbit/s");
+        // Allow a short initial burst, with no minimum throughput assumption.
+        assert!(mbps == 0 || rate <= f64::from(mbps) * 1.1);
+        assert_eq!(*lock(&first.bytes), *lock(&original.bytes));
+        assert_eq!(*lock(&second.bytes), *lock(&original.bytes));
+        assert!(source.stats()?.uploaded_bytes >= (2 * BYTES) as u64);
     }
     Ok(())
 }
