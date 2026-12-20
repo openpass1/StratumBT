@@ -27,6 +27,8 @@ use shardis_engine::pieces::{BLOCK_SIZE, Block};
 struct Budget {
     rate: Option<NonZeroU32>,
     deadline: Option<Instant>,
+    #[cfg(test)]
+    trace: Option<Vec<(Instant, u32)>>,
 }
 
 impl Budget {
@@ -44,6 +46,10 @@ impl Budget {
     fn charge(&mut self, size: u32) {
         if let Some(rate) = self.rate {
             let now = Instant::now();
+            #[cfg(test)]
+            if let Some(trace) = &mut self.trace {
+                trace.push((now, size));
+            }
             let start = self.deadline.unwrap_or(now).max(now);
             self.deadline =
                 Some(start + Duration::from_secs_f64(f64::from(size) / f64::from(rate.get())));
@@ -60,6 +66,19 @@ impl Limits {
     pub fn set(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
         self.down.lock().unwrap().set(down);
         self.up.lock().unwrap().set(up);
+    }
+}
+
+#[cfg(test)]
+impl Limits {
+    pub(super) fn record_reservations(&self) {
+        for bucket in [&self.down, &self.up] {
+            bucket.lock().unwrap().trace = Some(Vec::new());
+        }
+    }
+
+    pub(super) fn take_reservations(&self) -> [Vec<(Instant, u32)>; 2] {
+        [&self.down, &self.up].map(|bucket| bucket.lock().unwrap().trace.take().unwrap())
     }
 }
 
@@ -429,8 +448,15 @@ impl Monitor for State {
     fn can_request(&self) -> bool {
         self.limits.down.lock().unwrap().wait().is_zero()
     }
-    fn requested(&self, bytes: u32) {
-        self.limits.down.lock().unwrap().charge(bytes);
+    fn try_reserve_request(&self, bytes: u32) -> bool {
+        // A different torrent can consume the slot while this coordinator
+        // picks its block. Check and charge under the shared session lock.
+        let mut budget = self.limits.down.lock().unwrap();
+        if self.stopped() || !budget.wait().is_zero() {
+            return false;
+        }
+        budget.charge(bytes);
+        true
     }
     fn downloaded(&self, block: Block) {
         self.downloaded
@@ -453,7 +479,7 @@ fn jobs_share_limits_and_changes_clear_only_the_changed_budget() {
     let b = State::new(Scope::Loopback, limits.clone(), 96);
     limits.set(NonZeroU32::new(1024), NonZeroU32::new(1024));
     assert!(a.can_request());
-    a.requested(16384);
+    assert!(a.try_reserve_request(16384));
     assert!(!b.can_request());
     limits.set(NonZeroU32::new(1024), None);
     assert!(!a.can_request());
@@ -469,6 +495,7 @@ fn jobs_share_limits_and_changes_clear_only_the_changed_budget() {
     assert_eq!(b.snapshot().unwrap().uploaded_bytes, 16384);
     assert!(!a.limits.up.lock().unwrap().wait().is_zero());
     a.stop.store(true, Ordering::Release);
+    assert!(!a.try_reserve_request(32));
     assert_eq!(
         a.reserve(32).unwrap_err().kind(),
         io::ErrorKind::Interrupted
@@ -669,4 +696,51 @@ fn refreshed_ports_and_connected_pex_peers_survive_group_rotation() {
     assert_eq!(state.retry_delay(1), Some(Duration::from_secs(1)));
     assert_eq!(state.retry_delay(2), Some(Duration::from_secs(2)));
     assert_eq!(state.retry_delay(u32::MAX), Some(Duration::from_secs(60)));
+}
+
+#[test]
+fn only_one_reservation_succeeds_after_five_positive_hints() {
+    let limits = Arc::new(Limits::default());
+    limits.set(NonZeroU32::new(1024), None);
+    let jobs: Vec<_> = (0..5)
+        .map(|_| State::new(Scope::Loopback, limits.clone(), 2 * u64::from(BLOCK_SIZE)))
+        .collect();
+    // Model the worst case: all coordinators observed an idle link before
+    // selecting a block. Only a successful reservation can authorize sending it.
+    assert!(jobs.iter().all(Monitor::can_request));
+    let send = || {
+        jobs.iter()
+            .filter(|job| job.try_reserve_request(BLOCK_SIZE))
+            .count()
+    };
+    assert_eq!(send(), 1);
+    assert_eq!(send(), 0);
+    limits.set(None, None);
+    assert_eq!(send(), jobs.len());
+}
+
+#[test]
+fn concurrent_reservations_allow_only_one_first_block() {
+    use std::sync::Barrier;
+    let limits = Arc::new(Limits::default());
+    limits.set(NonZeroU32::new(1024), None);
+    let start = Barrier::new(5);
+    let sent = thread::scope(|scope| {
+        let workers: Vec<_> = (0..5)
+            .map(|_| {
+                let job = State::new(Scope::Loopback, limits.clone(), 2 * u64::from(BLOCK_SIZE));
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    job.try_reserve_request(BLOCK_SIZE)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|&granted| granted)
+            .count()
+    });
+    assert_eq!(sent, 1);
 }

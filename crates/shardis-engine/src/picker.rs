@@ -243,6 +243,17 @@ impl Picker {
         Some(ticket.block)
     }
 
+    /// Roll back the block just selected by next, before sending REQUEST
+    /// or processing another event. No wire CANCEL is needed for this copy.
+    pub(crate) fn withdraw(&mut self, peer: usize, block: Block) {
+        let flight = self
+            .peers
+            .get_mut(&peer)
+            .and_then(|p| p.remove(block))
+            .expect("just selected a block for this peer");
+        self.release(flight);
+    }
+
     fn duplicate(&mut self, peer: usize, now: u64) -> Option<(usize, Request)> {
         let have = &self.peers[&peer].have;
         let (other, i, _) = self
@@ -298,5 +309,57 @@ impl Picker {
         for piece in self.pieces.iter_mut().flatten() {
             piece.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pieces::BLOCK_SIZE;
+
+    fn connected(len: u32) -> Picker {
+        let mut picker = Picker::new(vec![Some(Piece::new(1, 0, len, len).unwrap())]);
+        for id in 0..2 {
+            picker.update(id, &[true]);
+            picker.unchoke(id);
+        }
+        picker
+    }
+
+    #[test]
+    fn unsent_short_tail_can_be_selected_again_without_disturbing_its_neighbor() {
+        let mut picker = connected(BLOCK_SIZE + 13);
+        let head = picker.next(0, 0, 1000).unwrap();
+        let tail = picker.next(0, 1, 10).unwrap();
+        assert_eq!(tail.len, 13);
+        picker.withdraw(0, tail);
+        assert_eq!(picker.in_flight(0), 1);
+        assert!(picker.expired(11).is_empty());
+        assert!(picker.accept(0, tail).is_none());
+        assert_eq!(picker.next(1, 12, 1000), Some(tail));
+        let (first, cancel) = picker.accept(0, head).unwrap();
+        assert!(cancel.is_none());
+        assert!(picker.piece_mut(0).written(first).is_none());
+        let (last, cancel) = picker.accept(1, tail).unwrap();
+        assert!(cancel.is_none());
+        assert!(picker.piece_mut(0).written(last).is_some());
+        assert_eq!(picker.outstanding, 0);
+    }
+
+    #[test]
+    fn unsent_endgame_copy_preserves_the_original_ticket_and_deadline() {
+        let mut picker = connected(BLOCK_SIZE);
+        let block = picker.next(0, 0, 1000).unwrap();
+        assert_eq!(picker.next(1, ENDGAME_DELAY_MS, 10), Some(block));
+        picker.withdraw(1, block);
+        assert_eq!(picker.in_flight(1), 0);
+        assert_eq!(picker.outstanding, 1);
+        assert!(picker.accept(1, block).is_none());
+        assert!(picker.expired(999).is_empty());
+        assert_eq!(picker.expired(1000), [0]);
+        let (ticket, cancel) = picker.accept(0, block).unwrap();
+        assert!(cancel.is_none());
+        assert!(picker.piece_mut(0).written(ticket).is_some());
+        assert_eq!(picker.outstanding, 0);
     }
 }

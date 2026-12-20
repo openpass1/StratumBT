@@ -1,5 +1,7 @@
 //! Experimental engine. The scheduler owns the transitions between a local
 //! check, downloading and serving. No network activity during a local check.
+#[cfg(test)]
+mod concurrent;
 mod discovery;
 mod disk;
 #[cfg(test)]

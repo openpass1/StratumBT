@@ -403,22 +403,30 @@ impl<'a> Session<'a> {
                 let id = self.cursor;
                 self.cursor = (id + 1) % n;
                 let p = &self.peers[id];
-                if p.closed || !p.unchoked || p.commands.is_closed() || p.commands.capacity() == 0 {
+                if p.closed || !p.unchoked {
                     continue;
                 }
-                if let Some(block) = self.picker.next(id, now, timeout) {
-                    if p.commands.try_send(Command::Request(block)).is_err() {
-                        self.disconnect(
-                            id,
-                            io::Error::new(ErrorKind::BrokenPipe, "request channel closed"),
-                        );
-                    } else {
-                        if let Some(m) = &self.network.monitor {
-                            m.requested(block.len);
-                        }
-                        budget -= 1;
-                    }
+                // Obtain a queue slot before choosing or charging a block.
+                // A closed channel is drained through the normal peer events.
+                let Ok(slot) = p.commands.try_reserve() else {
+                    continue;
+                };
+                let Some(block) = self.picker.next(id, now, timeout) else {
+                    continue;
+                };
+                if self
+                    .network
+                    .monitor
+                    .as_ref()
+                    .is_some_and(|m| !m.try_reserve_request(block.len))
+                {
+                    // Another torrent may have claimed the shared budget
+                    // since can_request(). Leave no unsent flight to expire.
+                    self.picker.withdraw(id, block);
+                    return;
                 }
+                slot.send(Command::Request(block));
+                budget -= 1;
             }
             if budget == before {
                 return;

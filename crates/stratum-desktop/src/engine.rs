@@ -670,7 +670,7 @@ mod tests {
         engine.shutdown().await
     }
 
-    fn assert_available(path: &Path) -> Result<()> {
+    pub(super) fn assert_available(path: &Path) -> Result<()> {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;

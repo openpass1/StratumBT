@@ -5426,7 +5426,7 @@ dependencies = [
 
 [[package]]
 name = "shardis"
-version = "0.2.0-alpha.9"
+version = "0.2.0-alpha.10"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5461,7 +5461,7 @@ dependencies = [
 
 [[package]]
 name = "shardis-engine"
-version = "0.2.0-alpha.9"
+version = "0.2.0-alpha.10"
 dependencies = [
  "data-encoding",
  "mio",
@@ -5477,7 +5477,7 @@ dependencies = [
 
 [[package]]
 name = "shardis-libtorrent"
-version = "0.2.0-alpha.9"
+version = "0.2.0-alpha.10"
 dependencies = [
  "anyhow",
  "cc",
@@ -5857,7 +5857,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stratum-core"
-version = "0.2.0-alpha.9"
+version = "0.2.0-alpha.10"
 dependencies = [
  "rusqlite",
  "serde",

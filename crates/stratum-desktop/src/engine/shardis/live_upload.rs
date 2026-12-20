@@ -21,8 +21,8 @@ use crate::{
     metainfo,
 };
 
-const BLOCK: usize = 16_384;
-const TAIL: usize = 37;
+pub(super) const BLOCK: usize = 16_384;
+pub(super) const TAIL: usize = 37;
 
 async fn handshake(peer: &mut TcpStream, hash: [u8; 20], id: u8) -> Result<()> {
     let mut hello = [0; 68];
@@ -54,7 +54,7 @@ fn request(index: u32, length: usize) -> [u8; 13] {
     message
 }
 
-async fn send_piece(peer: &mut TcpStream, index: u32, bytes: &[u8]) -> Result<()> {
+pub(super) async fn send_piece(peer: &mut TcpStream, index: u32, bytes: &[u8]) -> Result<()> {
     peer.write_u32(9 + bytes.len() as u32).await?;
     peer.write_u8(7).await?;
     peer.write_u32(index).await?;
@@ -63,14 +63,14 @@ async fn send_piece(peer: &mut TcpStream, index: u32, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-async fn ask(peer: &mut TcpStream, index: u32, length: usize) -> Result<()> {
+pub(super) async fn ask(peer: &mut TcpStream, index: u32, length: usize) -> Result<()> {
     let message = request(index, length);
     peer.write_u32(message.len() as u32).await?;
     peer.write_all(&message).await?;
     Ok(())
 }
 
-async fn expect_piece(peer: &mut TcpStream, index: u32, expected: &[u8]) -> Result<()> {
+pub(super) async fn expect_piece(peer: &mut TcpStream, index: u32, expected: &[u8]) -> Result<()> {
     let piece = frame(peer).await?;
     ensure!(piece.len() == expected.len() + 9);
     assert_eq!(piece[0], 7);
@@ -80,12 +80,48 @@ async fn expect_piece(peer: &mut TcpStream, index: u32, expected: &[u8]) -> Resu
     Ok(())
 }
 
-async fn first_piece(
-    listener: TcpListener,
-    client: SocketAddr,
+pub(super) struct Fixture {
+    pub(super) key: String,
+    pub(super) path: std::path::PathBuf,
+    pub(super) data: Vec<u8>,
     hash: [u8; 20],
-    data: &[u8],
-) -> Result<(TcpStream, TcpStream)> {
+    listener: TcpListener,
+}
+
+pub(super) async fn add_fixture(
+    engine: &mut Engine,
+    target: &std::path::Path,
+    name: &str,
+    value: u8,
+) -> Result<Fixture> {
+    let mut data = vec![value; BLOCK + TAIL];
+    data[BLOCK..].fill(value + 1);
+    let mut raw = format!(
+        "d4:infod6:lengthi{}e4:name{}:{name}12:piece lengthi{BLOCK}e6:pieces40:",
+        data.len(),
+        name.len()
+    )
+    .into_bytes();
+    for piece in data.chunks(BLOCK) {
+        let mut sha = Sha1::new();
+        sha.update(piece);
+        raw.extend_from_slice(&sha.finish());
+    }
+    raw.extend_from_slice(b"ee");
+    let hash = TorrentFile::parse(&raw)?.hash;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let preview = metainfo::preview(raw, vec![listener.local_addr()?], None)?;
+    engine.add(&preview, target, vec![0]).await?;
+    Ok(Fixture {
+        key: preview.meta.key.clone(),
+        path: target.join(name),
+        data,
+        hash,
+        listener,
+    })
+}
+
+async fn offer_both(listener: &TcpListener, hash: [u8; 20]) -> Result<TcpStream> {
     let (mut source, _) = listener.accept().await?;
     source.set_nodelay(true)?;
     handshake(&mut source, hash, 11).await?;
@@ -94,6 +130,23 @@ async fn first_piece(
         .write_all(&[0, 0, 0, 2, 5, 0xc0, 0, 0, 0, 1, 1])
         .await?; // both pieces, unchoke
 
+    Ok(source)
+}
+
+pub(super) async fn offer_repair(
+    listener: &TcpListener,
+    hash: [u8; 20],
+    data: &[u8],
+) -> Result<TcpStream> {
+    let mut source = offer_both(listener, hash).await?;
+    assert_eq!(frame(&mut source).await?, request(1, TAIL));
+    send_piece(&mut source, 1, &data[BLOCK..]).await?;
+    // Keep the socket alive through verification. No reliance on FIN vs reset.
+    Ok(source)
+}
+
+pub(super) async fn prepare(job: &Fixture, client: SocketAddr) -> Result<(TcpStream, TcpStream)> {
+    let mut source = offer_both(&job.listener, job.hash).await?;
     // Requests can be pipelined in either order. Hold the tail and wait for
     // the client's HAVE, which requires a successful disk hash check.
     let mut sent = false;
@@ -102,7 +155,7 @@ async fn first_piece(
     while !verified || !pending {
         match frame(&mut source).await?.as_slice() {
             msg if !sent && msg == request(0, BLOCK) => {
-                send_piece(&mut source, 0, &data[..BLOCK]).await?;
+                send_piece(&mut source, 0, &job.data[..BLOCK]).await?;
                 sent = true;
             }
             msg if !pending && msg == request(1, TAIL) => pending = true,
@@ -111,12 +164,58 @@ async fn first_piece(
         }
     }
 
+    let receiver = receiver(client, job.hash, 0x80).await?; // only piece zero
+    Ok((source, receiver))
+}
+
+pub(super) async fn receiver(
+    client: SocketAddr,
+    hash: [u8; 20],
+    bitfield: u8,
+) -> Result<TcpStream> {
     let mut receiver = TcpStream::connect(client).await?;
     receiver.set_nodelay(true)?;
     handshake(&mut receiver, hash, 22).await?;
-    assert_eq!(frame(&mut receiver).await?, [5, 0x80]); // only piece zero
+    assert_eq!(frame(&mut receiver).await?, [5, bitfield]);
     receiver.write_all(&[0, 0, 0, 1, 2]).await?;
     assert_eq!(frame(&mut receiver).await?, [1]); // unchoked
+    Ok(receiver)
+}
+
+pub(super) async fn ask_tail(receiver: &mut TcpStream) -> Result<()> {
+    assert_eq!(
+        frame(receiver).await.context("waiting for final HAVE")?,
+        [4, 0, 0, 0, 1]
+    );
+    ask(receiver, 1, TAIL)
+        .await
+        .context("requesting the tail")?;
+    Ok(())
+}
+
+pub(super) async fn receive_tail(
+    mut receiver: TcpStream,
+    data: &[u8],
+    state: &super::State,
+) -> Result<()> {
+    expect_piece(&mut receiver, 1, &data[BLOCK..])
+        .await
+        .context("receiving the entire tail on the original connection")?;
+    // Once all bytes have been verified, let the client disconnect.
+    // Winsock can reset a half-closed socket instead of replying with
+    // FIN. Check the server's cleanup and counters independently.
+    drop(receiver);
+    while !state.connected().is_empty() {
+        state.snapshot()?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(state.snapshot()?.uploaded_bytes, data.len() as u64);
+    Ok(())
+}
+
+async fn first_piece(job: &Fixture, client: SocketAddr) -> Result<(TcpStream, TcpStream)> {
+    let (source, mut receiver) = prepare(job, client).await?;
+    let data = &job.data;
     ask(&mut receiver, 0, BLOCK).await?;
     expect_piece(&mut receiver, 0, &data[..BLOCK]).await?;
     Ok((source, receiver))
@@ -155,23 +254,8 @@ async fn transfer(seed: bool) -> Result<()> {
     let mut settings = engine.queue.settings().clone();
     settings.seed_after_completion = seed;
     engine.apply(Input::Configure(settings)).await?;
-    let mut data = vec![42; BLOCK + TAIL];
-    data[BLOCK..].fill(43);
-    let mut raw = format!(
-        "d4:infod6:lengthi{}e4:name7:out.bin12:piece lengthi{BLOCK}e6:pieces40:",
-        data.len()
-    )
-    .into_bytes();
-    for piece in data.chunks(BLOCK) {
-        let mut sha = Sha1::new();
-        sha.update(piece);
-        raw.extend_from_slice(&sha.finish());
-    }
-    raw.extend_from_slice(b"ee");
-    let hash = TorrentFile::parse(&raw)?.hash;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let preview = metainfo::preview(raw, vec![listener.local_addr()?], None)?;
-    engine.add(&preview, &target, vec![0]).await?;
+    let job = add_fixture(&mut engine, &target, "out.bin", 42).await?;
+    let data = &job.data;
     let run = engine.queue.entries()[0].run_id().context("missing run")?;
     let Running::Shardis(task) = &engine.active[&run].handle else {
         unreachable!()
@@ -183,26 +267,16 @@ async fn transfer(seed: bool) -> Result<()> {
     let transfer = timeout(Duration::from_secs(12), async {
         // Release the tail only after the receiving peer and the queue have
         // both observed the first upload during this download run.
-        let ((mut source, mut receiver), ()) = tokio::try_join!(
-            first_piece(listener, address, hash, &data),
-            first_upload(&mut engine, run)
-        )
-        .context("exchanging the first piece while downloading")?;
+        let ((mut source, mut receiver), ()) =
+            tokio::try_join!(first_piece(&job, address), first_upload(&mut engine, run))
+                .context("exchanging the first piece while downloading")?;
         send_piece(&mut source, 1, &data[BLOCK..])
             .await
             .context("sending the tail upstream")?;
 
         // No queue ticks here. The final HAVE can precede permission to
         // seed. Queue a real request on this same connection in both cases.
-        assert_eq!(
-            frame(&mut receiver)
-                .await
-                .context("waiting for final HAVE")?,
-            [4, 0, 0, 0, 1]
-        );
-        ask(&mut receiver, 1, TAIL)
-            .await
-            .context("requesting the tail")?;
+        ask_tail(&mut receiver).await?;
         let mut ticks = interval(Duration::from_millis(20));
         loop {
             ticks.tick().await;
@@ -222,18 +296,7 @@ async fn transfer(seed: bool) -> Result<()> {
             assert_eq!(entry.status(), Status::Seeding);
             assert_eq!(entry.run_id(), Some(run));
             assert_eq!(engine.pieces(run)?, [true, true]);
-            expect_piece(&mut receiver, 1, &data[BLOCK..])
-                .await
-                .context("receiving the entire tail on the original connection")?;
-            // Once all bytes have been verified, let the client disconnect.
-            // Winsock can reset a half-closed socket instead of replying with
-            // FIN. Check the server's cleanup and counters independently.
-            drop(receiver);
-            while !state.connected().is_empty() {
-                state.snapshot()?;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(state.snapshot()?.uploaded_bytes, data.len() as u64);
+            receive_tail(receiver, data, &state).await?;
         } else {
             assert_eq!(entry.status(), Status::Stopped);
             assert_eq!(entry.run_id(), None);
@@ -263,7 +326,7 @@ async fn transfer(seed: bool) -> Result<()> {
             state.snapshot().err()
         )
     })?;
-    assert_eq!(fs::read(target.join("out.bin"))?, data);
+    assert_eq!(fs::read(job.path)?, job.data);
     Ok(())
 }
 

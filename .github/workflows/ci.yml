@@ -41,6 +41,8 @@ jobs:
           cache-on-failure: true
       - run: cargo +stable fmt --all --check
       - run: cargo +stable test --locked --workspace --all-targets
+      - name: Recheck one and five downloads with shared pacing and restart
+        run: cargo +stable test --locked -p shardis --lib engine::shardis::concurrent:: -- --nocapture
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo

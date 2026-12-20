@@ -212,10 +212,24 @@ pub trait Monitor: Send + Sync {
     /// A valid handshake makes a PEX candidate eligible for later retries.
     fn peer_connected(&self, _address: SocketAddr) {}
     fn peers(&self, _peers: &[Peer]) {}
+    /// Read-only scheduling hint, also used to distinguish rate limiting
+    /// from a stalled swarm. A positive result reserves no bandwidth.
     fn can_request(&self) -> bool {
         true
     }
     fn requested(&self, _bytes: u32) {}
+    /// Reserve the exact block length immediately before enqueueing a request.
+    /// Return false without waiting or charging to defer scheduling.
+    /// The default preserves the two legacy callbacks. Their separate check
+    /// and charge are not atomic across sessions sharing a counter. Such
+    /// monitors must override this method and perform both under one lock.
+    fn try_reserve_request(&self, bytes: u32) -> bool {
+        if !self.can_request() {
+            return false;
+        }
+        self.requested(bytes);
+        true
+    }
     fn downloaded(&self, _block: crate::pieces::Block) {}
     fn allows_candidate(&self, _addr: SocketAddr) -> bool {
         true
@@ -252,6 +266,25 @@ impl fmt::Debug for Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_request_reservation_charges_legacy_monitors_once_on_success() {
+        #[derive(Default)]
+        struct Legacy(AtomicUsize);
+        impl Monitor for Legacy {
+            fn can_request(&self) -> bool {
+                self.0.load(Ordering::Relaxed) == 0
+            }
+            fn requested(&self, bytes: u32) {
+                self.0.fetch_add(bytes as usize, Ordering::Relaxed);
+            }
+        }
+
+        let monitor = Legacy::default();
+        assert!(monitor.try_reserve_request(37));
+        assert!(!monitor.try_reserve_request(41));
+        assert_eq!(monitor.0.load(Ordering::Relaxed), 37);
+    }
+
     #[test]
     fn public_and_lab_scopes_are_disjoint() {
         for ip in [
