@@ -6,10 +6,11 @@ import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table
 export { Row, Line, Sample }
 
 export struct Choice { name: string, size: string, checked: bool, id: int }
+export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
 export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
-    rqbit: bool, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
+    engine: EngineChoice, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
     folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
     card: bool, preview: bool, automatic: bool,
 }
@@ -78,10 +79,14 @@ export component App inherits Window {
     in property <string> version;
     in property <string> libtorrent-version;
     in property <string> licenses;
-    in property <bool> running-rqbit;
+    in property <EngineChoice> running-engine;
     in property <string> active-upload;
     in property <int> max-upload-mbps;
-    private property <string> engine-name: running-rqbit ? "librqbit" : "libtorrent";
+    pure function engine-name(choice: EngineChoice) -> string {
+        return choice == EngineChoice.shardis ? "Shardis" : choice == EngineChoice.rqbit ? "librqbit" : "libtorrent";
+    }
+    private property <bool> show-shardis-info: draft.engine == EngineChoice.shardis || running-engine == EngineChoice.shardis;
+    private property <string> magnet-hint: "В magnet-ссылке нужен трекер (tr) или адрес пира (x.pe).";
     in-out property <int> modal;
     in-out property <string> error-message;
     in-out property <string> magnet;
@@ -253,8 +258,17 @@ export component App inherits Window {
                 }
                 if root.modal == 1: VerticalLayout {
                     spacing: 12px;
-                    Action { label: "Открыть файл .torrent"; glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
-                    Hint { text: "Или вставьте magnet-ссылку с идентификатором BTIH"; }
+                    HorizontalLayout {
+                        alignment: start; spacing: 14px;
+                        Action { label: "Открыть файл .torrent"; glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
+                        if root.running-engine == EngineChoice.shardis: Hint {
+                            text: "Только публичные торренты v1";
+                        }
+                    }
+                    Hint {
+                        text: root.running-engine == EngineChoice.shardis
+                            ? root.magnet-hint : "Или вставьте magnet-ссылку с идентификатором BTIH";
+                    }
                     LineEdit { text <=> root.magnet; placeholder-text: "magnet:?xt=urn:btih:…"; accepted => { root.action("magnet"); } }
                     HorizontalLayout { alignment: end;
                         Action { primary: true; width: 140px; label: "Продолжить"; glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
@@ -346,24 +360,43 @@ export component App inherits Window {
                         Switch { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled => { root.draft.seed = self.checked; } }
                     }
                     if root.settings-tab == 2: VerticalLayout {
-                        spacing: 11px; alignment: start;
+                        spacing: root.show-shardis-info ? 7px : 11px;
+                        alignment: start; vertical-stretch: 1;
                         HorizontalLayout {
                             spacing: 4px; height: 35px;
                             Label { text: "Движок BitTorrent"; font-weight: 600; horizontal-stretch: 1; }
-                            for engine[i] in ["libtorrent", "librqbit"]: Action {
-                                width: 116px; label: engine; has-icon: false;
-                                selected: root.draft.rqbit == (i == 1);
-                                clicked => { root.draft.rqbit = (i == 1); }
+                            for choice in [EngineChoice.libtorrent, EngineChoice.rqbit, EngineChoice.shardis]: Action {
+                                width: 116px; label: root.engine-name(choice); has-icon: false;
+                                selected: root.draft.engine == choice;
+                                accessible-checkable: true;
+                                accessible-checked: self.selected;
+                                clicked => { root.draft.engine = choice; }
                             }
                         }
                         Hint {
-                            text: root.draft.rqbit == root.running-rqbit
-                                ? "Сейчас работает " + root.engine-name + ". Смена движка — после перезапуска Shardis."
-                                : "Сейчас работает " + root.engine-name + ". После перезапуска включится " + (root.draft.rqbit ? "librqbit." : "libtorrent.");
-                            color: root.draft.rqbit == root.running-rqbit ? Colors.muted : Colors.ink;
+                            text: "Сейчас работает " + root.engine-name(root.running-engine) + (root.draft.engine == root.running-engine
+                                ? ". Для смены движка потребуется перезапуск."
+                                : ". После перезапуска включится " + root.engine-name(root.draft.engine) + ".");
+                            color: root.draft.engine == root.running-engine ? Colors.muted : Colors.ink;
                             wrap: word-wrap;
                         }
-                        Rule {}
+                        if root.show-shardis-info: Rectangle {
+                            height: 64px; border-radius: 8px; background: Colors.hover;
+                            HorizontalLayout {
+                                padding: 8px; spacing: 8px; cross-axis-alignment: start;
+                                Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.ink; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    HorizontalLayout {
+                                        Hint { text: "Экспериментальный движок Shardis"; font-weight: 600; color: Colors.text; horizontal-stretch: 1; }
+                                        Hint { text: "TCP  ·  DHT  ·  PEX"; color: Colors.ink; }
+                                    }
+                                    Hint { text: "Только публичные торренты v1. Приватные раздачи и v2 недоступны."; }
+                                    Hint { text: root.magnet-hint; }
+                                }
+                            }
+                        }
+                        if !root.show-shardis-info: Rule {}
                         HorizontalLayout {
                             VerticalLayout {
                                 spacing: 3px; horizontal-stretch: 1;
@@ -420,7 +453,7 @@ export component App inherits Window {
                         Switch { text: "Сворачивать в трей при закрытии окна"; checked: root.draft.tray; toggled => { root.draft.tray = self.checked; } }
                         Action { label: "О программе"; has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
                     }
-                    Rectangle { vertical-stretch: 1; }
+                    if root.settings-tab != 2: Rectangle { vertical-stretch: 1; }
                     Rule {}
                     HorizontalLayout { height: 37px;
                         Action { label: "Обновления"; width: 140px; glyph: @image-url("icons/refresh.svg"); clicked => { root.return-to-settings = true; root.modal = 5; } }
@@ -458,7 +491,7 @@ export component App inherits Window {
                         VerticalLayout {
                             spacing: 4px; alignment: center;
                             Label { text: logo.product; font-size: 25px; letter-spacing: -0.5px; font-weight: 700; }
-                            Label { text: root.version + "   ·   Windows x64   ·   " + root.engine-name; }
+                            Label { text: root.version + "   ·   Windows x64   ·   " + root.engine-name(root.running-engine); }
                             Hint { text: "libtorrent " + root.libtorrent-version + "   ·   BSD 3-Clause"; }
                             Hint { text: "librqbit 9.1   ·   Apache License 2.0"; }
                         }

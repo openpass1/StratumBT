@@ -1,0 +1,398 @@
+//! Volatile transfer data. Only the scheduler commits verified progress.
+use anyhow::{Result, bail};
+use shardis_engine::{
+    network::{self, Monitor, Scope},
+    wire::Progress,
+};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    num::NonZeroU32,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use super::{Peer, Phase, Snapshot};
+use crate::swarm::Totals;
+use shardis_engine::pieces::{BLOCK_SIZE, Block};
+
+/// All jobs draw from the same clock. A block can start when its predecessor's
+/// budget has elapsed. Empty time never accumulates into a burst allowance.
+#[derive(Default)]
+struct Budget {
+    rate: Option<NonZeroU32>,
+    deadline: Option<Instant>,
+}
+
+impl Budget {
+    fn set(&mut self, rate: Option<NonZeroU32>) {
+        if self.rate != rate {
+            self.rate = rate;
+            self.deadline = None;
+        }
+    }
+    fn wait(&self) -> Duration {
+        self.deadline.map_or(Duration::ZERO, |t| {
+            t.saturating_duration_since(Instant::now())
+        })
+    }
+    fn charge(&mut self, size: u32) {
+        if let Some(rate) = self.rate {
+            let now = Instant::now();
+            let start = self.deadline.unwrap_or(now).max(now);
+            self.deadline =
+                Some(start + Duration::from_secs_f64(f64::from(size) / f64::from(rate.get())));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Limits {
+    down: Mutex<Budget>,
+    up: Mutex<Budget>,
+}
+impl Limits {
+    pub fn set(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
+        self.down.lock().unwrap().set(down);
+        self.up.lock().unwrap().set(up);
+    }
+}
+
+struct Latest {
+    stats: Snapshot,
+    have: Vec<bool>,
+    sources: Vec<network::Peer>,
+    uploads: HashMap<SocketAddr, u64>,
+    error: Option<String>,
+    since: Instant,
+    last_down: u64,
+    last_up: u64,
+}
+
+pub(super) struct State {
+    pub stop: Arc<AtomicBool>,
+    pub started: AtomicBool,
+    pub exhausted: AtomicBool,
+    pub downloaded: AtomicU64,
+    pub uploaded: AtomicU64,
+    pub left: AtomicU64,
+    pub activity: AtomicBool,
+    scope: Scope,
+    candidates: Mutex<Vec<SocketAddr>>,
+    quarantine: Mutex<HashMap<SocketAddr, Instant>>,
+    // The engine caps each piece at 4 MiB or 256 blocks. Count a block
+    // towards the idle deadline at most once across corrupt retries.
+    received: Mutex<HashMap<u32, [u64; 4]>>,
+    pub verified: AtomicU64,
+    limits: Arc<Limits>,
+    latest: Mutex<Latest>,
+}
+
+impl State {
+    pub fn new(scope: Scope, limits: Arc<Limits>, length: u64) -> Self {
+        Self {
+            stop: Arc::default(),
+            started: false.into(),
+            exhausted: false.into(),
+            downloaded: 0.into(),
+            uploaded: 0.into(),
+            left: length.into(),
+            activity: false.into(),
+            scope,
+            candidates: Mutex::default(),
+            quarantine: Mutex::default(),
+            received: Mutex::default(),
+            verified: 0.into(),
+            limits,
+            latest: Mutex::new(Latest {
+                stats: Snapshot {
+                    phase: Phase::Checking,
+                    progress_bytes: 0,
+                    finished: false,
+                    file_progress: vec![],
+                    download_bps: 0,
+                    upload_bps: 0,
+                    uploaded_bytes: 0,
+                    seeds: 0,
+                    peers: 0,
+                    discovered: 0,
+                    totals: Totals::default(),
+                },
+                have: vec![],
+                sources: vec![],
+                uploads: HashMap::new(),
+                error: None,
+                since: Instant::now(),
+                last_down: 0,
+                last_up: 0,
+            }),
+        }
+    }
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    pub fn fail(&self, message: String) {
+        self.latest.lock().unwrap().error = Some(message);
+    }
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        let mut last = self.latest.lock().unwrap();
+        if let Some(e) = &last.error {
+            bail!("{e}");
+        }
+        let up = self.uploaded.load(Ordering::Relaxed);
+        let elapsed = last.since.elapsed();
+        if elapsed >= Duration::from_millis(500) {
+            let down = self.downloaded.load(Ordering::Relaxed);
+            last.stats.download_bps =
+                ((down - last.last_down) as f64 / elapsed.as_secs_f64()) as u64;
+            last.stats.upload_bps = ((up - last.last_up) as f64 / elapsed.as_secs_f64()) as u64;
+            last.last_down = down;
+            last.last_up = up;
+            last.since = Instant::now();
+        }
+        last.stats.uploaded_bytes = up;
+        last.stats.seeds = last
+            .sources
+            .iter()
+            .filter(|p| p.connected && p.seed)
+            .count() as u32;
+        last.stats.peers = (last
+            .sources
+            .iter()
+            .filter(|p| p.connected && !p.seed)
+            .count()
+            + last.uploads.len()) as u32;
+        last.stats.discovered = last
+            .stats
+            .discovered
+            .max(last.stats.seeds + last.stats.peers);
+        Ok(last.stats.clone())
+    }
+    pub fn pieces(&self) -> Vec<bool> {
+        self.latest.lock().unwrap().have.clone()
+    }
+    pub fn connected(&self) -> Vec<Peer> {
+        let last = self.latest.lock().unwrap();
+        last.sources
+            .iter()
+            .filter(|s| s.connected)
+            .map(|p| Peer {
+                address: p.address.to_string(),
+                client: String::new(),
+                downloaded: p.received,
+                uploaded: 0,
+            })
+            .chain(last.uploads.iter().map(|(addr, &uploaded)| Peer {
+                address: addr.to_string(),
+                client: String::new(),
+                downloaded: 0,
+                uploaded,
+            }))
+            .collect()
+    }
+    pub fn totals(&self, totals: Totals) {
+        self.latest.lock().unwrap().stats.totals = totals;
+    }
+    pub fn phase(&self, phase: Phase, finished: bool) {
+        let mut last = self.latest.lock().unwrap();
+        last.stats.finished = finished;
+        last.stats.phase = phase;
+    }
+    pub fn resume(&self) {
+        let mut last = self.latest.lock().unwrap();
+        last.stats.phase = Phase::Live;
+        self.started.store(true, Ordering::Release);
+    }
+    pub fn progress(&self, p: &Progress) {
+        let mut last = self.latest.lock().unwrap();
+        last.stats.file_progress.clone_from(&p.file_progress);
+        last.stats.progress_bytes = p.verified_bytes;
+        last.have.clone_from(&p.have);
+        if !p.checking {
+            self.verified.store(p.verified_bytes, Ordering::Relaxed);
+            self.received
+                .lock()
+                .unwrap()
+                .retain(|&idx, _| !p.have[idx as usize]);
+        }
+    }
+    pub fn extend(&self, addrs: &[SocketAddr]) {
+        let mut candidates = self.candidates.lock().unwrap();
+        for &addr in addrs {
+            if self.scope.allows(addr)
+                && !candidates
+                    .iter()
+                    .any(|a| *a == addr || (self.scope == Scope::Public && a.ip() == addr.ip()))
+            {
+                if candidates.len() == 256 {
+                    candidates.remove(0);
+                }
+                candidates.push(addr);
+            }
+        }
+        self.latest.lock().unwrap().stats.discovered = candidates.len() as u32;
+    }
+    pub fn wait_candidates(&self) {
+        while !self.stopped() {
+            let peers = self.candidates.lock().unwrap();
+            let mut bad = self.quarantine.lock().unwrap();
+            bad.retain(|_, until| *until > Instant::now());
+            if peers.iter().any(|a| !bad.contains_key(a)) {
+                break;
+            }
+            drop(bad);
+            drop(peers);
+            thread::sleep(Duration::from_millis(75));
+        }
+    }
+    pub fn connect(&self, addr: SocketAddr) {
+        self.latest.lock().unwrap().uploads.insert(addr, 0);
+    }
+    pub fn disconnect(&self, addr: SocketAddr) {
+        self.latest.lock().unwrap().uploads.remove(&addr);
+    }
+    pub fn upload(&self, addr: SocketAddr, bytes: u32) -> io::Result<()> {
+        loop {
+            if self.stopped() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut up = self.limits.up.lock().unwrap();
+            let wait = up.wait();
+            if wait.is_zero() {
+                up.charge(bytes);
+                break;
+            }
+            drop(up);
+            thread::sleep(wait.min(Duration::from_millis(20)));
+        }
+        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        if let Some(sent) = self.latest.lock().unwrap().uploads.get_mut(&addr) {
+            *sent += u64::from(bytes);
+        }
+        Ok(())
+    }
+}
+
+impl Monitor for State {
+    fn candidates(&self) -> Vec<SocketAddr> {
+        let mut list = self.candidates.lock().unwrap();
+        let mut bad = self.quarantine.lock().unwrap();
+        bad.retain(|_, until| *until > Instant::now());
+        let mut result = Vec::new();
+        let mut count = 0;
+        for addr in list.iter() {
+            count += 1;
+            if !bad.contains_key(addr) {
+                result.push(*addr);
+            }
+            if result.len() == 8 {
+                break;
+            }
+        }
+        list.rotate_left(count);
+        result
+    }
+    fn corrupt(&self, source: SocketAddr) {
+        let mut bad = self.quarantine.lock().unwrap();
+        if bad.len() >= 256
+            && let Some(old) = bad.iter().min_by_key(|(_, time)| **time).map(|(&a, _)| a)
+        {
+            bad.remove(&old);
+        }
+        bad.insert(source, Instant::now() + Duration::from_secs(300));
+    }
+    fn exhausted(&self) {
+        self.exhausted.store(true, Ordering::Release);
+    }
+    fn peers(&self, peers: &[network::Peer]) {
+        self.latest.lock().unwrap().sources = peers.to_vec();
+    }
+    fn can_request(&self) -> bool {
+        self.limits.down.lock().unwrap().wait().is_zero()
+    }
+    fn requested(&self, bytes: u32) {
+        self.limits.down.lock().unwrap().charge(bytes);
+    }
+    fn downloaded(&self, block: Block) {
+        self.downloaded
+            .fetch_add(block.len.into(), Ordering::Relaxed);
+        let position = (block.begin / BLOCK_SIZE) as usize;
+        let mut seen = self.received.lock().unwrap();
+        let word = &mut seen.entry(block.index).or_default()[position / 64];
+        let bit = 1u64 << (position % 64);
+        if *word & bit == 0 {
+            *word |= bit;
+            self.activity.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn jobs_share_limits_and_changes_clear_only_the_changed_budget() {
+    let limits = Arc::new(Limits::default());
+    let a = State::new(Scope::Loopback, limits.clone(), 96);
+    let b = State::new(Scope::Loopback, limits.clone(), 96);
+    limits.set(NonZeroU32::new(1024), NonZeroU32::new(1024));
+    assert!(a.can_request());
+    a.requested(16384);
+    assert!(!b.can_request());
+    limits.set(NonZeroU32::new(1024), None);
+    assert!(!a.can_request());
+    limits.set(None, None);
+    assert!(b.can_request());
+    let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+    limits.set(None, NonZeroU32::new(1024));
+    b.upload(addr, 16384).unwrap();
+    assert!(!a.limits.up.lock().unwrap().wait().is_zero());
+    a.stop.store(true, Ordering::Release);
+    assert_eq!(
+        a.upload(addr, 32).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
+fn fresh_discovery_replaces_exhausted_candidates_with_a_bounded_pool() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let list = (1..=270)
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .collect::<Vec<_>>();
+    state.extend(&list);
+    assert_eq!(state.snapshot().unwrap().discovered, 256);
+    let mut peers = Vec::new();
+    for _ in 0..32 {
+        peers.extend(state.candidates());
+    }
+    assert_eq!(peers, &list[14..]);
+}
+
+#[test]
+fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
+    let state = State::new(Scope::Loopback, Arc::default(), 32768);
+    let peers = [
+        SocketAddr::from(([127, 0, 0, 1], 8080)),
+        SocketAddr::from(([127, 0, 0, 1], 8081)),
+    ];
+    state.extend(&peers);
+    let block = Block {
+        index: 0,
+        begin: 0,
+        len: BLOCK_SIZE,
+    };
+    state.downloaded(block);
+    assert!(state.activity.swap(false, Ordering::AcqRel));
+    state.corrupt(peers[0]);
+    assert_eq!(state.candidates(), peers[1..]);
+    state.downloaded(block);
+    assert!(!state.activity.load(Ordering::Acquire));
+    state.downloaded(Block {
+        begin: BLOCK_SIZE,
+        ..block
+    });
+    assert!(state.activity.load(Ordering::Acquire));
+}

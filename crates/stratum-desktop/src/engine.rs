@@ -2,6 +2,7 @@ mod backend;
 use backend::{Backend, Running};
 pub use backend::{Peer, Phase, Snapshot};
 mod integrity;
+mod shardis;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
@@ -103,6 +104,7 @@ impl Engine {
 
     pub fn running_engine(&self) -> EngineKind {
         match self.backend {
+            Backend::Shardis(_) => EngineKind::Shardis,
             Backend::Rqbit(_) => EngineKind::Rqbit,
             Backend::Libtorrent(_) => EngineKind::Libtorrent,
         }
@@ -140,13 +142,17 @@ impl Engine {
         &self,
         source: crate::metainfo::Source,
     ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
-        let session = match &self.backend {
-            Backend::Rqbit(s) => Some(s.clone()),
-            Backend::Libtorrent(_) => None,
+        let (session, own) = match &self.backend {
+            Backend::Rqbit(s) => (Some(s.clone()), None),
+            Backend::Libtorrent(_) => (None, None),
+            Backend::Shardis(s) => (None, Some(s.scope)),
         };
         let cache = self.cache.clone();
         async move {
             use crate::metainfo::{Source, inspect, inspect_file};
+            if let Some(scope) = own {
+                return shardis::preview(scope, source).await;
+            }
             let native = session.is_none();
             let preview = match source {
                 Source::File(path) => inspect_file(&path)?,
@@ -177,6 +183,13 @@ impl Engine {
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
+        // Stop network activity on every job before waiting for any final
+        // tracker acknowledgements. Each worker still owns its disk barrier.
+        for active in self.active.values() {
+            if let Running::Shardis(task) = &active.handle {
+                task.cancel();
+            }
+        }
         // Preserve the saved queue intent across process restarts.
         let runs: Vec<_> = self.active.keys().copied().collect();
         for run in runs {
@@ -239,6 +252,9 @@ impl Engine {
                 && !self.queue.entries().iter().any(|e| &e.torrent().key == key),
             "Список изменился, повторите добавление"
         );
+        if matches!(self.backend, Backend::Shardis(_)) {
+            shardis::validated(&preview.meta, &preview.bytes)?;
+        }
         let mut reserved = plan.reserve(preview, &self.cache)?;
         let effects = self.queue.apply(
             now(),
@@ -289,7 +305,7 @@ impl Engine {
     pub fn handle(&self, run: RunId) -> Option<&Arc<ManagedTorrent>> {
         match &self.active.get(&run)?.handle {
             Running::Rqbit(_, h) => Some(h),
-            Running::Libtorrent(_) => None,
+            Running::Libtorrent(_) | Running::Shardis(_) => None,
         }
     }
 
@@ -453,6 +469,11 @@ impl Engine {
             let Some(active) = self.active.get_mut(&run) else {
                 continue;
             };
+            if let Running::Shardis(t) = &active.handle
+                && t.take_activity()
+            {
+                self.queue.note_activity(now(), run);
+            }
             let Some(entry) = self
                 .queue
                 .entries()
@@ -570,6 +591,7 @@ mod tests {
         }
         let backend = match choice {
             EngineKind::Libtorrent => Backend::Libtorrent(shardis_libtorrent::Session::new(true)?),
+            EngineKind::Shardis => Backend::Shardis(shardis::Session::new(true)),
             EngineKind::Rqbit => Backend::Rqbit(rq.clone()),
         };
         Engine::with_backend(queue, backend, cache)
@@ -577,6 +599,14 @@ mod tests {
 
     fn listen_addr(engine: &Engine) -> SocketAddr {
         match &engine.backend {
+            Backend::Shardis(_) => engine
+                .active
+                .values()
+                .find_map(|active| match &active.handle {
+                    Running::Shardis(t) => Some(t.address),
+                    _ => None,
+                })
+                .unwrap(),
             Backend::Rqbit(s) => s.listen_addr().unwrap(),
             Backend::Libtorrent(s) => ([127, 0, 0, 1], s.listen_port()).into(),
         }
@@ -595,6 +625,7 @@ mod tests {
         let mut engine = Engine::with_backend(queue, backend, cache.clone())?;
         let assert_rate = |engine: &Engine, expected: u32| -> Result<()> {
             let actual = match &engine.backend {
+                Backend::Shardis(_) => unreachable!(),
                 Backend::Libtorrent(s) => s.limits()?.1,
                 Backend::Rqbit(s) => s.ratelimits.get_upload_bps().map_or(0, NonZeroU32::get),
             };
@@ -669,6 +700,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn launch_and_delete_during_seeding() -> Result<()> {
+        launch(EngineKind::Shardis).await?;
         launch(EngineKind::Libtorrent).await?;
         launch(EngineKind::Rqbit).await
     }
@@ -751,6 +783,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn shardis_swarm() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(90), transfer(EngineKind::Shardis)).await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn libtorrent_swarm() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(90), transfer(EngineKind::Libtorrent)).await?
     }
@@ -829,6 +866,30 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
+        let mut settings = engine.queue.settings().clone();
+        settings.engine = EngineKind::Shardis;
+        engine.apply(Input::Configure(settings)).await?;
+        engine.shutdown().await?;
+        drop(engine);
+        let queue = Queue::open(&db)?;
+        assert_eq!(queue.settings().engine, EngineKind::Shardis);
+        let backend = Backend::open(queue.settings().engine, &profile, true).await?;
+        let mut engine = Engine::with_backend(queue, backend, cache.clone())?;
+        loop {
+            engine.tick().await?;
+            let e = &engine.queue.entries()[0];
+            if let Status::Failed(reason) = e.status() {
+                anyhow::bail!("Shardis handoff failed: {reason}");
+            }
+            if e.run_id()
+                .and_then(|id| engine.snapshot(id))
+                .is_some_and(|s| s.phase == Phase::Live && s.finished)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_available(&dest)?;
         let mut settings = engine.queue.settings().clone();
         settings.engine = EngineKind::Libtorrent;
         engine.apply(Input::Configure(settings)).await?;
@@ -916,6 +977,17 @@ mod tests {
             .id;
         let key = preview.meta.key.clone();
         let mut engine = client(&db, &receiver, cache.clone(), choice)?;
+        if choice == EngineKind::Shardis {
+            let from_file = engine.preview(Source::File(path.clone())).await?;
+            let from_magnet = engine
+                .preview(Source::Magnet(format!(
+                    "{}&x.pe={peer}",
+                    torrent.as_magnet()
+                )))
+                .await?;
+            assert_eq!(from_file.meta.key, from_magnet.meta.key);
+            assert!(from_magnet.peers.contains(&peer));
+        }
         let folder = target.join("seed");
         fs::create_dir(&folder)?;
         let skipped = folder.join("other.bin");

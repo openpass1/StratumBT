@@ -376,13 +376,20 @@ fn network_controls(
 ) -> Result<()> {
     click(app, 690., 210.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Auto);
-    assert!(!app.get_draft().rqbit);
+    assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
     capture(app, "network-auto")?;
+    click(app, 835., 274.);
+    assert_eq!(app.get_draft().engine, EngineChoice::Shardis);
+    assert_eq!(app.get_running_engine(), EngineChoice::Libtorrent);
+    capture(app, "network-shardis")?;
     app.window().set_size(LogicalSize::new(930., 600.));
+    capture(app, "network-shardis-compact")?;
+    click(app, 440., 193.);
+    assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
     capture(app, "network-compact")?;
-    click(app, 675., 193.);
-    assert!(app.get_draft().rqbit);
-    assert!(!app.get_running_rqbit());
+    click(app, 560., 193.);
+    assert_eq!(app.get_draft().engine, EngineChoice::Rqbit);
+    assert_eq!(app.get_running_engine(), EngineChoice::Libtorrent);
     click(app, 460., 367.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Manual);
     // A worker update must leave the unsaved choices alone.
@@ -396,10 +403,12 @@ fn network_controls(
     assert_eq!(app.get_draft().upload_mbps, 11);
     click(app, 650., 367.);
     click(app, 677., 520.);
-    assert!(matches!(rx.try_recv(), Ok(Command::Save(p)) if p.rqbit
-        && p.upload_mode == UploadMode::Unlimited && p.download == 0));
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Save(p)) if p.engine == EngineChoice::Rqbit
+        && p.upload_mode == UploadMode::Unlimited && p.download == 0)
+    );
     app.invoke_cancel();
-    assert!(!app.get_prefs().rqbit);
+    assert_eq!(app.get_prefs().engine, EngineChoice::Libtorrent);
 
     let mut previous = app.get_prefs();
     previous.upload_mode = UploadMode::Legacy;
@@ -415,8 +424,79 @@ fn network_controls(
     click(app, 669., 368.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Legacy);
     assert_eq!(app.get_draft().legacy_kib.as_str(), "17");
+    click(app, 680., 193.);
+    click(app, 677., 520.);
+    let Ok(Command::Save(saved)) = rx.try_recv() else {
+        panic!("engine selection was not saved");
+    };
+    assert_eq!(saved.engine, EngineChoice::Shardis);
+    assert_eq!(saved.upload_mode, UploadMode::Legacy);
+    assert_eq!(saved.legacy_kib.as_str(), "17");
     app.invoke_cancel();
+    // Saving a preference must not switch the currently running engine.
+    app.set_prefs(saved);
+    app.invoke_show_settings();
+    click(app, 535., 128.);
+    assert_eq!(app.get_draft().engine, EngineChoice::Shardis);
+    assert_eq!(app.get_running_engine(), EngineChoice::Libtorrent);
+    app.set_running_engine(EngineChoice::Shardis);
+    capture(app, "network-shardis-active")?;
+    click(app, 390., 415.);
+    assert_eq!(app.get_draft().upload_mode, UploadMode::Manual);
+    capture(app, "network-shardis-manual")?;
+    click(app, 440., 193.);
+    assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
+    assert_eq!(app.get_running_engine(), EngineChoice::Shardis);
+    app.invoke_cancel();
+    assert_eq!(app.get_prefs().engine, EngineChoice::Shardis);
+    app.set_modal(1);
+    capture(app, "add-shardis")?;
+    magnet_without_sources(app, rx)?;
+    app.invoke_cancel();
+    app.set_magnet("".into());
+    app.set_running_engine(EngineChoice::Libtorrent);
     Ok(())
+}
+
+fn magnet_without_sources(
+    app: &App,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+) -> Result<()> {
+    use shardis::engine::Engine;
+    use stratum_core::{EngineKind, Queue};
+
+    // Reopen the preference saved by the dialog. A BTIH alone must fail
+    // before contacting any tracker or starting a DHT lookup.
+    let profile = tempfile::tempdir()?;
+    let database = profile.path().join("queue.sqlite");
+    let mut prefs = app.get_prefs();
+    prefs.folder = profile.path().to_string_lossy().as_ref().into();
+    let mut queue = Queue::open(&database)?;
+    queue.apply(0, Input::Configure(view::settings(prefs)?))?;
+    drop(queue);
+    let queue = Queue::open(&database)?;
+    assert_eq!(queue.settings().engine, EngineKind::Shardis);
+
+    app.set_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into());
+    click(app, 665., 390.);
+    assert_eq!(app.get_modal(), 2);
+    let Ok(Command::Inspect(source)) = rx.try_recv() else {
+        panic!("magnet was not submitted");
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let engine = runtime.block_on(Engine::open(queue, profile.path()))?;
+    assert_eq!(engine.running_engine(), EngineKind::Shardis);
+    let error = runtime
+        .block_on(engine.preview(source))
+        .err()
+        .context("accepted a magnet without sources")?;
+    let message = format!("{error:#}");
+    assert!(message.contains("трекер (tr)") && message.contains("x.pe"));
+    app.set_modal(1);
+    app.set_error_message(message.into());
+    capture(app, "add-shardis-no-source")
 }
 
 #[test]
@@ -427,7 +507,11 @@ fn network_preferences_roundtrip() -> Result<()> {
     let home = tempfile::tempdir()?;
     let folder = Some(home.path().to_string_lossy().into_owned());
     let nonzero = |v| NonZeroU32::new(v).unwrap();
-    for engine in [EngineKind::Libtorrent, EngineKind::Rqbit] {
+    for engine in [
+        EngineKind::Libtorrent,
+        EngineKind::Rqbit,
+        EngineKind::Shardis,
+    ] {
         for upload in [
             UploadLimit::Auto,
             UploadLimit::Unlimited,
@@ -469,6 +553,27 @@ fn network_preferences_roundtrip() -> Result<()> {
         (None, "без ограничений"),
     ] {
         assert_eq!(view::upload_label(rate).as_str(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_engine_names_remain_compatible() -> Result<()> {
+    use stratum_core::{EngineKind, Settings};
+
+    for (profile, expected) in [
+        ("{}", EngineKind::Libtorrent),
+        (r#"{"engine":"Libtorrent"}"#, EngineKind::Libtorrent),
+        (r#"{"engine":"Rqbit"}"#, EngineKind::Rqbit),
+        (r#"{"engine":"Shardis"}"#, EngineKind::Shardis),
+    ] {
+        let settings: Settings = serde_json::from_str(profile)?;
+        assert_eq!(settings.engine, expected);
+        assert_eq!(view::prefs(&settings).engine, EngineChoice::from(expected));
+        assert_eq!(
+            serde_json::from_slice::<Settings>(&serde_json::to_vec(&settings)?)?,
+            settings
+        );
     }
     Ok(())
 }

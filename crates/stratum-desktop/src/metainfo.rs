@@ -102,7 +102,11 @@ pub(crate) fn inspect_file(path: &Path) -> Result<Preview> {
     preview(read(path)?, vec![], None)
 }
 
-fn preview(bytes: Vec<u8>, peers: Vec<SocketAddr>, only: Option<Vec<usize>>) -> Result<Preview> {
+pub(crate) fn preview(
+    bytes: Vec<u8>,
+    peers: Vec<SocketAddr>,
+    only: Option<Vec<usize>>,
+) -> Result<Preview> {
     let meta = Arc::new(Meta::parse(&bytes)?);
     let selected = meta
         .files

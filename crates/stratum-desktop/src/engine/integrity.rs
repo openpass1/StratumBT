@@ -114,7 +114,10 @@ impl Engine {
         ensure!(!self.checking(&key), "Дождитесь окончания проверки");
         let t = self.transfer(&key)?;
         files::check_source(&t, &self.cache)?;
-        let (meta, _) = Meta::load(&t)?;
+        let (meta, bytes) = Meta::load(&t)?;
+        if matches!(self.backend, super::Backend::Shardis(_)) {
+            super::shardis::validated(&meta, &bytes)?;
+        }
         let file = if let Some(id) = file {
             ensure!(
                 files::selected(&t.files, id) && meta.files.iter().any(|f| f.id == id),

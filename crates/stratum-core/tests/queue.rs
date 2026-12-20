@@ -400,3 +400,17 @@ fn last_destination_is_committed_with_the_torrent() {
     assert_eq!(q.settings().default_directory.as_deref(), Some("D:/test"));
     assert_eq!(q.settings().create_subfolder, Some(true));
 }
+
+#[test]
+fn blocks_keep_slow_downloads_alive_without_committing_unverified_data() {
+    let mut q = queue(&["a", "b", "c"]);
+    let a = run(&q, "a");
+    q.note_activity(119, a);
+    assert!(q.apply(238, Tick).unwrap().is_empty());
+    assert_eq!(entry(&q, "a").downloaded(), 0);
+    assert_eq!(q.apply(239, Tick).unwrap(), [Effect::Stop { run: a }]);
+    q.apply(240, Report(a, Stopped)).unwrap();
+    let b = run(&q, "b");
+    q.note_activity(350, a);
+    assert_eq!(q.apply(360, Tick).unwrap(), [Effect::Stop { run: b }]);
+}

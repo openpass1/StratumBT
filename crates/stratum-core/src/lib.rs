@@ -56,6 +56,20 @@ impl Queue {
         &self.state.entries
     }
 
+    /// A valid new block keeps a slow transfer alive before a full piece can
+    /// be verified. No persistent byte counter changes until verification.
+    pub fn note_activity(&mut self, now: u64, id: RunId) {
+        if let Some(run) = self
+            .state
+            .entries
+            .iter_mut()
+            .filter_map(|e| e.run.as_mut())
+            .find(|r| r.id == id && !r.stopping && r.transfer == Transfer::Download)
+        {
+            run.last_data = now;
+        }
+    }
+
     /// `now` is Unix time in seconds. Use one clock for ticks and reports.
     /// Backend effects are published only after the state change commits.
     /// A failed write leaves the old state intact, so the input can be retried.

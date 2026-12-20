@@ -5426,10 +5426,11 @@ dependencies = [
 
 [[package]]
 name = "shardis"
-version = "0.2.0-alpha.5"
+version = "0.2.0-alpha.6"
 dependencies = [
  "anyhow",
  "arboard",
+ "data-encoding",
  "dirs",
  "fs2",
  "i-slint-backend-testing",
@@ -5446,6 +5447,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shardis-engine",
  "shardis-libtorrent",
  "slint",
  "slint-build",
@@ -5459,7 +5461,7 @@ dependencies = [
 
 [[package]]
 name = "shardis-engine"
-version = "0.2.0-alpha.5"
+version = "0.2.0-alpha.6"
 dependencies = [
  "data-encoding",
  "percent-encoding",
@@ -5474,7 +5476,7 @@ dependencies = [
 
 [[package]]
 name = "shardis-libtorrent"
-version = "0.2.0-alpha.5"
+version = "0.2.0-alpha.6"
 dependencies = [
  "anyhow",
  "cc",
@@ -5854,7 +5856,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stratum-core"
-version = "0.2.0-alpha.5"
+version = "0.2.0-alpha.6"
 dependencies = [
  "rusqlite",
  "serde",

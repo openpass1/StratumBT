@@ -24,6 +24,7 @@ pub enum EngineKind {
     #[default]
     Libtorrent,
     Rqbit,
+    Shardis,
 }
 
 /// One aggregate budget for all uploading torrents in a session. Keep the

@@ -5,7 +5,7 @@ use shardis::engine::{Engine, Phase, now};
 use slint::{Model, ModelRc, SharedString, VecModel};
 use stratum_core::{EngineKind, Palette, Settings, Status, Theme, UpdateChannel, UploadLimit};
 
-use crate::{App, Line, Options, Row, Sample, UploadMode};
+use crate::{App, EngineChoice, Line, Options, Row, Sample, UploadMode};
 
 pub fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
@@ -13,6 +13,26 @@ pub fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
 
 fn num(n: Option<NonZeroU32>) -> i32 {
     n.map_or(0, |n| n.get() as i32)
+}
+
+impl From<EngineKind> for EngineChoice {
+    fn from(value: EngineKind) -> Self {
+        match value {
+            EngineKind::Libtorrent => Self::Libtorrent,
+            EngineKind::Rqbit => Self::Rqbit,
+            EngineKind::Shardis => Self::Shardis,
+        }
+    }
+}
+
+impl From<EngineChoice> for EngineKind {
+    fn from(value: EngineChoice) -> Self {
+        match value {
+            EngineChoice::Libtorrent => Self::Libtorrent,
+            EngineChoice::Rqbit => Self::Rqbit,
+            EngineChoice::Shardis => Self::Shardis,
+        }
+    }
 }
 
 pub fn prefs(s: &Settings) -> Options {
@@ -32,7 +52,7 @@ pub fn prefs(s: &Settings) -> Options {
         start: s.auto_start,
         seed: s.seed_after_completion,
         download: num(s.download_kib_per_sec),
-        rqbit: s.engine == EngineKind::Rqbit,
+        engine: s.engine.into(),
         upload_mode,
         upload_mbps,
         legacy_kib: legacy_kib.into(),
@@ -84,11 +104,7 @@ pub fn settings(p: Options) -> Result<Settings> {
         auto_start: p.start,
         seed_after_completion: p.seed,
         download_kib_per_sec: NonZeroU32::new(p.download as u32),
-        engine: if p.rqbit {
-            EngineKind::Rqbit
-        } else {
-            EngineKind::Libtorrent
-        },
+        engine: p.engine.into(),
         upload,
         default_directory: Some(p.folder.to_string()),
         theme: match p.theme {
@@ -259,7 +275,9 @@ impl View {
             let peers = live.map_or(0, |s| s.peers);
             let connected = seeds + peers;
             let totals = match engine.running_engine() {
-                EngineKind::Libtorrent => stats.map(|s| s.totals).unwrap_or_default(),
+                EngineKind::Libtorrent | EngineKind::Shardis => {
+                    stats.map(|s| s.totals).unwrap_or_default()
+                }
                 EngineKind::Rqbit => engine.totals(&t.key),
             };
             down += d;
@@ -594,7 +612,7 @@ impl View {
     pub fn render(&mut self, engine: &Engine, ui: &slint::Weak<App>, sample: bool) {
         let snap = self.snapshot(engine, sample);
         let options = prefs(engine.queue.settings());
-        let running_rqbit = engine.running_engine() == EngineKind::Rqbit;
+        let running_engine = engine.running_engine().into();
         let active_upload = upload_label(engine.upload_limit_bps());
         let columns = engine.queue.settings().columns;
         let (filter, tab) = (self.filter, self.tab);
@@ -603,7 +621,7 @@ impl View {
             if app.get_prefs() != options {
                 app.set_prefs(options);
             }
-            app.set_running_rqbit(running_rqbit);
+            app.set_running_engine(running_engine);
             app.set_active_upload(active_upload);
             if !app.get_columns().iter().eq(columns) {
                 app.set_columns(model(columns.to_vec()));

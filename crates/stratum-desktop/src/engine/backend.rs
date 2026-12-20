@@ -1,5 +1,5 @@
 //! One transfer backend per running client. The UI only sees snapshots, and
-//! the scheduler receives the same verified-byte reports from either engine.
+//! the scheduler receives the same verified-byte reports from all engines.
 use std::{net::SocketAddr, num::NonZeroU32, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
@@ -10,16 +10,19 @@ use librqbit::{
 use shardis_libtorrent as lt;
 use stratum_core::{EngineKind, Torrent};
 
+use super::shardis;
 use crate::{files, handles::Handles, metainfo::Meta, swarm::Totals, update};
 
 pub(super) enum Backend {
     Rqbit(Arc<Session>),
     Libtorrent(lt::Session),
+    Shardis(shardis::Session),
 }
 
 pub(super) enum Running {
     Rqbit(Arc<Session>, Arc<ManagedTorrent>),
     Libtorrent(lt::Torrent),
+    Shardis(shardis::Task),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,7 @@ pub enum Phase {
     Live,
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub phase: Phase,
     pub progress_bytes: u64,
@@ -67,6 +71,7 @@ pub(super) async fn rqbit_session(profile: &Path, metadata_only: bool) -> Result
 impl Backend {
     pub async fn open(choice: EngineKind, profile: &Path, local: bool) -> Result<Self> {
         match choice {
+            EngineKind::Shardis => Ok(Self::Shardis(shardis::Session::new(local))),
             EngineKind::Rqbit => Ok(Self::Rqbit(rqbit_session(profile, false).await?)),
             EngineKind::Libtorrent => Ok(Self::Libtorrent(
                 lt::Session::new(local).context("Не удалось запустить libtorrent")?,
@@ -79,6 +84,10 @@ impl Backend {
             Self::Rqbit(session) => {
                 session.ratelimits.set_download_bps(down);
                 session.ratelimits.set_upload_bps(up);
+                Ok(())
+            }
+            Self::Shardis(session) => {
+                session.limits(down, up);
                 Ok(())
             }
             Self::Libtorrent(session) => session.set_limits(down, up),
@@ -94,6 +103,10 @@ impl Backend {
     ) -> Result<(Running, Handles)> {
         let folder = t.directory.as_deref().context("Не указана папка")?;
         match self {
+            Self::Shardis(session) => {
+                let (task, handles) = session.start(t, meta, &bytes, peers)?;
+                Ok((Running::Shardis(task), handles))
+            }
             Self::Libtorrent(session) => {
                 let (storage, handles) = files::before_native_start(t, meta)?;
                 let handle = session.add(&bytes, &t.files, peers, storage)?;
@@ -127,6 +140,7 @@ impl Backend {
 impl Running {
     pub async fn stop(&self) -> Result<()> {
         match self {
+            Self::Shardis(t) => t.stop().await,
             Self::Rqbit(s, h) => s.delete(h.id().into(), false).await,
             Self::Libtorrent(t) => t.stop(),
         }
@@ -134,6 +148,7 @@ impl Running {
 
     pub async fn resume(&self) -> Result<()> {
         match self {
+            Self::Shardis(t) => t.resume(),
             Self::Rqbit(s, h) => s.unpause(h).await,
             Self::Libtorrent(t) => t.resume(),
         }
@@ -141,6 +156,7 @@ impl Running {
 
     pub fn snapshot(&self) -> Result<Snapshot> {
         match self {
+            Self::Shardis(t) => t.snapshot(),
             Self::Rqbit(_, h) => {
                 let s = h.stats();
                 let phase = match s.state {
@@ -198,6 +214,7 @@ impl Running {
 
     pub fn pieces(&self) -> Result<Vec<bool>> {
         match self {
+            Self::Shardis(t) => Ok(t.pieces()),
             Self::Rqbit(s, h) => {
                 let (bits, count) = Api::new(s.clone(), None).api_dump_haves(h.id().into())?;
                 Ok(bits.iter().by_vals().take(count as usize).collect())
@@ -208,6 +225,7 @@ impl Running {
 
     pub fn peers(&self) -> Result<Vec<Peer>> {
         match self {
+            Self::Shardis(t) => Ok(t.peers()),
             Self::Rqbit(s, h) => {
                 let info =
                     Api::new(s.clone(), None).api_peer_stats(h.id().into(), Default::default())?;

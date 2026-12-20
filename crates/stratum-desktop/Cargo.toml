@@ -10,6 +10,8 @@ description = "Shardis desktop client"
 unsafe_code = "deny"
 
 [dependencies]
+shardis-engine = { path = "../shardis-engine" }
+data-encoding = "2"
 shardis-libtorrent = { path = "../shardis-libtorrent" }
 stratum-core = { path = "../stratum-core" }
 anyhow = "1"
