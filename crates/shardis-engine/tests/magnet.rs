@@ -7,7 +7,7 @@ use std::{
 
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-use shardis_engine::{magnet::Magnet, metadata};
+use shardis_engine::{magnet::Magnet, metadata, network::Scope};
 
 fn reference() -> (&'static [u8], [u8; 20], String) {
     let raw = b"d6:lengthi1e4:name8:test.bin12:piece lengthi16384e6:pieces20:12345678901234567890e";
@@ -42,6 +42,46 @@ fn accepts_both_btih_encodings_and_never_formats_tokens() -> io::Result<()> {
         link.resolve(1, Duration::from_secs(3)).unwrap_err().kind(),
         ErrorKind::NotFound
     );
+    Ok(())
+}
+
+#[test]
+fn public_magnets_validate_hints_without_dns_or_early_dht() -> io::Result<()> {
+    let (_, hash, uri) = reference();
+    for suffix in [
+        "&tr=https://tracker.example.org/announce?token=secret",
+        "&tr=udp://tracker.example.org:80/announce",
+        "&x.pe=peer.example.org:6881",
+        "&x.pe=1.1.1.1:6881",
+        "&x.pe=[2606:4700:4700::1111]:6881",
+    ] {
+        let input = format!("{uri}{suffix}");
+        let magnet = Magnet::parse_in(Scope::Public, &input)?;
+        assert_eq!(magnet.info_hash(), hash);
+        assert!(!format!("{magnet:?}").contains("secret"));
+        assert!(Magnet::parse(&input).is_err());
+    }
+    for suffix in [
+        "&tr=http://127.0.0.1/secret",
+        "&tr=udp://[::1]:80/secret",
+        "&tr=https://tracker.local/secret",
+        "&x.pe=192.168.10.1:6881",
+        "&x.pe=[::ffff:127.0.0.1]:6881",
+        "&x.pe=peer.example.org:+80",
+        "&x.pe=peer.example.org:0",
+        "&x.pe=[peer.example.org]:80",
+        "&x.pe=secret@peer.example.org:80",
+        "&x.pe=peer.example.org:80%2Fsecret",
+    ] {
+        let err = Magnet::parse_in(Scope::Public, &format!("{uri}{suffix}")).unwrap_err();
+        assert!(!format!("{err:?}").contains("secret"));
+    }
+    let missing = Magnet::parse_in(Scope::Public, &uri)?
+        .resolve(6881, Duration::from_secs(3))
+        .unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::NotFound);
+    assert!(missing.to_string().contains("DHT"));
+    assert!(missing.to_string().contains("private"));
     Ok(())
 }
 
@@ -96,7 +136,12 @@ fn a_silent_peer_leaves_time_for_the_next_peer_and_name_comes_from_info() -> io:
     real.set_nonblocking(true)?;
     let first = stalled.local_addr()?;
     let second = real.local_addr()?;
-    let uri = format!("{uri}&dn=untrusted.exe&x.pe={first}&x.pe={first}&x.pe={second}");
+    let tracker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    tracker.set_nonblocking(true)?;
+    let address = format!("http://{}/announce?passkey=secret", tracker.local_addr()?);
+    let uri = format!(
+        "{uri}&dn=untrusted.exe&x.pe={first}&x.pe={first}&x.pe={second}&tr={address}&tr={address}"
+    );
     let link = Magnet::parse(&uri)?;
     thread::scope(|s| -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -116,6 +161,11 @@ fn a_silent_peer_leaves_time_for_the_next_peer_and_name_comes_from_info() -> io:
         let result = link.resolve(12345, Duration::from_secs(3))?;
         seed.join().unwrap()?;
         assert_eq!(result.info.name(), "test.bin");
+        assert_eq!(result.raw_info, raw);
+        assert_eq!(result.trackers.len(), 1);
+        assert_eq!(result.trackers[0].as_str(), address);
+        assert!(!format!("{result:?}").contains("secret"));
+        assert_eq!(tracker.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         assert_eq!(result.peers, [first, second]);
         Ok(())
     })

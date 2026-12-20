@@ -3,18 +3,43 @@
 
 use std::{io, net::TcpStream, time::Duration};
 
-use super::{Part, Storage, V1, invalid};
+use super::{FileIo, Layout, Part, Storage, V1, invalid};
+use crate::network::Scope;
+
+// Protocol violations and damaged files can both be InvalidData. Preserve
+// the original kind for existing callers and tag only local source failures.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct SourceError(io::Error);
+
+fn source_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), SourceError(error))
+}
+
+#[derive(Debug)]
+pub(super) enum Source {
+    Files(Vec<(u64, bool)>),
+    Host(Layout),
+}
 
 /// Metadata and availability from a completed disk transfer or offline check.
 #[derive(Debug)]
 pub struct DiskVerified<'a> {
     pub(super) meta: V1<'a>,
     pub(super) have: Vec<bool>,
-    pub(super) layout: Vec<(u64, bool)>,
+    pub(super) layout: Source,
+    pub(super) scope: Scope,
+    pub(super) peer_id: Option<[u8; 20]>,
     pub(super) upload_timeout: Duration,
 }
 
 impl DiskVerified<'_> {
+    /// True for an inaccessible or untrusted source, including a failed
+    /// whole-piece checksum. Peer I/O and budget errors affect only one upload.
+    pub fn is_source_error(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|e| e.is::<SourceError>())
+    }
+
     /// Set the total time budget per incoming transfer (default 60 seconds).
     /// The shorter idle timeout still applies to every socket operation.
     pub fn with_upload_timeout(mut self, timeout: Duration) -> io::Result<Self> {
@@ -33,7 +58,7 @@ impl DiskVerified<'_> {
         self.have.get(index as usize).copied().unwrap_or(false)
     }
 
-    /// Serve one loopback connection. The caller must reopen only authorized
+    /// Serve one permitted connection. The caller must reopen only authorized
     /// files, in original order, using dedicated scratch for skipped entries.
     /// Read-only handles suffice. A changed or missing piece aborts the upload.
     pub fn serve_one(
@@ -51,32 +76,203 @@ impl DiskVerified<'_> {
         &self,
         stream: TcpStream,
         mut open: impl FnMut() -> io::Result<Vec<Part>>,
+        reserve: impl FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let Source::Files(layout) = &self.layout else {
+            return Err(source_error(invalid("expected a file-backed seed")));
+        };
+        self.serve_checked(
+            stream,
+            |offset, piece| {
+                let parts = open()?;
+                if parts
+                    .iter()
+                    .map(|p| (p.len, p.selected))
+                    .ne(layout.iter().copied())
+                {
+                    return Err(invalid("seed file layout changed"));
+                }
+                Storage::new(self.meta.length, parts)?.read(offset, piece)
+            },
+            reserve,
+        )
+    }
+
+    /// Serve the verified subset through the host's authorized storage.
+    /// The host can adjust its shared budget on every block and return
+    /// Interrupted from `reserve` to stop. Shut down the socket from the
+    /// controlling thread to interrupt a blocked network read or write.
+    pub fn serve_storage(
+        &self,
+        stream: TcpStream,
+        layout: &Layout,
+        io: &dyn FileIo,
+        reserve: impl FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        if !matches!(&self.layout, Source::Host(original) if original == layout) {
+            return Err(source_error(invalid("seed file layout changed")));
+        }
+        layout
+            .validate(self.meta.info_hash, self.meta.length, io)
+            .map_err(source_error)?;
+        self.serve_checked(
+            stream,
+            |offset, piece| layout.read(io, offset, piece),
+            reserve,
+        )
+    }
+
+    fn serve_checked(
+        &self,
+        stream: TcpStream,
+        mut load: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
     ) -> io::Result<u64> {
         let mut cached = None;
         let mut piece = Vec::new();
-        self.meta
-            .serve(stream, &self.have, self.upload_timeout, |peer, block| {
+        self.meta.serve(
+            stream,
+            &self.have,
+            self.upload_timeout,
+            self.scope,
+            self.peer_id,
+            |peer, block| {
                 if cached != Some(block.index) {
-                    let parts = open()?;
-                    if parts
-                        .iter()
-                        .map(|p| (p.len, p.selected))
-                        .ne(self.layout.iter().copied())
-                    {
-                        return Err(invalid("seed file layout changed"));
-                    }
                     piece.resize(self.meta.piece_len(block.index)? as usize, 0);
-                    Storage::new(self.meta.length, parts)?
-                        .read(self.meta.piece_offset(block.index), &mut piece)?;
+                    load(self.meta.piece_offset(block.index), &mut piece).map_err(source_error)?;
                     if !self.meta.matches(block.index, &piece) {
-                        return Err(invalid("seed piece checksum mismatch"));
+                        return Err(source_error(invalid("seed piece checksum mismatch")));
                     }
                     cached = Some(block.index);
                 }
                 let begin = block.begin as usize;
                 reserve(block.len)?;
                 peer.send_block(block, &piece[begin..begin + block.len as usize])
-            })
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        metainfo::TorrentFile,
+        pieces::Block,
+        wire::{SwarmOptions, codec},
+    };
+    use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+    use std::{
+        io::{ErrorKind, Read, Write},
+        net::{Ipv4Addr, Shutdown, TcpListener},
+    };
+
+    struct Disk(Option<&'static [u8; 3]>);
+
+    impl FileIo for Disk {
+        fn read(&self, _: u32, _: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.copy_from_slice(self.0.ok_or(ErrorKind::UnexpectedEof)?);
+            Ok(())
+        }
+        fn write(&self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
+            panic!("a seed cannot write")
+        }
+    }
+
+    #[test]
+    fn incoming_connections_reuse_the_announced_peer_id() -> io::Result<()> {
+        let mut bytes = b"d4:infod6:lengthi3e4:name3:abc12:piece lengthi16384e6:pieces20:".to_vec();
+        bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
+        bytes.extend_from_slice(b"ee");
+        let torrent = TorrentFile::parse(&bytes)?;
+        let meta = torrent.info.torrent()?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = listener.local_addr()?;
+        let announced = crate::tracker::Announce::new(torrent.hash, address.port(), 0)?.peer_id;
+        let mut options = SwarmOptions::default();
+        options.network.peer_id = Some(announced);
+        let layout = Layout::new(&torrent.info, &[(0, 3)], &[])?;
+        let disk = Disk(Some(b"abc"));
+        let host = meta.check_storage(&layout, &disk, &options, |_| {})?;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abc")?;
+        let part = Part {
+            file,
+            len: 3,
+            selected: true,
+        };
+        let files = meta.download_to_disk(&[], vec![part], &options)?;
+        let timeout = Duration::from_secs(3);
+        for seed in [&host.verified, &files.verified] {
+            for remote in [[42; 20], [43; 20], announced] {
+                let mut peer = TcpStream::connect_timeout(&address, timeout)?;
+                let (socket, _) = listener.accept()?;
+                peer.set_write_timeout(Some(timeout))?;
+                peer.set_read_timeout(Some(timeout))?;
+                peer.write_all(&codec::Geometry::from(&meta).handshake(Some(remote))?)?;
+                peer.shutdown(Shutdown::Write)?;
+                let result = match &seed.layout {
+                    Source::Host(_) => seed.serve_storage(socket, &layout, &disk, |_| Ok(())),
+                    Source::Files(_) => seed.serve_one(socket, || panic!("no block requested")),
+                };
+                if remote == announced {
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+                    continue;
+                }
+                assert_eq!(result?, 0);
+                let mut reply = [0; 68];
+                peer.read_exact(&mut reply)?;
+                assert_eq!(reply[28..48], torrent.hash);
+                assert_eq!(reply[48..], announced);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_data_failures_are_distinct_from_peer_and_budget_errors() -> io::Result<()> {
+        let mut bytes = b"d4:infod6:lengthi3e4:name3:abc12:piece lengthi16384e6:pieces20:".to_vec();
+        bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
+        bytes.extend_from_slice(b"ee");
+        let torrent = TorrentFile::parse(&bytes)?;
+        let meta = torrent.info.torrent()?;
+        let layout = Layout::new(&torrent.info, &[(0, 3)], &[])?;
+        let seed = meta
+            .check_storage(
+                &layout,
+                &Disk(Some(b"abc")),
+                &SwarmOptions::default(),
+                |_| {},
+            )?
+            .verified;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let timeout = Duration::from_secs(3);
+        for (contents, len, kind, local) in [
+            (Some(b"bad"), 3, ErrorKind::InvalidData, true),
+            (None, 3, ErrorKind::UnexpectedEof, true),
+            // Both the malformed request and the damaged file are InvalidData.
+            (Some(b"abc"), 4, ErrorKind::InvalidData, false),
+            (Some(b"abc"), 3, ErrorKind::Interrupted, false),
+        ] {
+            let mut peer = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
+            let (socket, _) = listener.accept()?;
+            peer.set_write_timeout(Some(timeout))?;
+            peer.write_all(&codec::Geometry::from(&meta).handshake(Some([42; 20]))?)?;
+            peer.write_all(codec::INTERESTED)?;
+            peer.write_all(&codec::request(Block {
+                index: 0,
+                begin: 0,
+                len,
+            }))?;
+            peer.shutdown(Shutdown::Write)?;
+            let err = seed
+                .serve_storage(socket, &layout, &Disk(contents), |_| {
+                    Err(ErrorKind::Interrupted.into())
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert_eq!(DiskVerified::is_source_error(&err), local);
+        }
+        Ok(())
     }
 }

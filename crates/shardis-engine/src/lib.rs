@@ -3,10 +3,12 @@
 //! freely in tests.
 
 mod bencode;
+pub mod dht;
 pub mod magnet;
 pub mod metadata;
 pub mod metainfo;
 pub mod network;
+pub mod pex;
 pub mod picker;
 pub mod pieces;
 pub mod storage;

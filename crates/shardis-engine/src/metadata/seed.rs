@@ -10,7 +10,7 @@ use super::{
     BLOCK, EXTENDED, LOCAL_ID, MAX_FRAME, MAX_MESSAGES, Peer, integer, invalid, parse, prefix,
     remote_id,
 };
-use crate::metainfo::Info;
+use crate::{metainfo::Info, network::Scope};
 
 /// Serve authenticated v1 metadata on one accepted loopback connection.
 /// A client may fetch a subset, request pieces out of order or retry them.
@@ -24,7 +24,7 @@ pub fn serve_one(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ErrorKind::InvalidInput)?;
-    let mut peer = Peer::new(stream, deadline)?;
+    let mut peer = Peer::new(Scope::Loopback, stream, deadline, None)?;
     Info::parse(hash, raw)?;
     let mut id = *b"-SH0001-000000000000";
     SystemRandom::new()

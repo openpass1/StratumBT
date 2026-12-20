@@ -1,6 +1,6 @@
 //! Hold back disk acknowledgements while a real sender keeps uploading.
 //! Reaching capacity is synchronized by jobs, not inferred from elapsed time.
-use super::{Buffer, CAPACITY, Clock, Job, Session, Storage, V1, Worker, channel, execute};
+use super::{Buffer, CAPACITY, Clock, Job, Session, Storage, Target, V1, Worker, channel, execute};
 use crate::{
     picker::Picker,
     pieces::{BLOCK_SIZE, Piece},
@@ -55,14 +55,14 @@ fn pressure(failure: Option<ErrorKind>) -> io::Result<()> {
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
 
-    let mut storage = Storage::new(
+    let mut storage = Target::Files(Storage::new(
         meta.length,
         vec![Part {
             len: meta.length,
             selected: true,
             file: tempfile()?,
         }],
-    )?;
+    )?);
     let mut snapshot = vec![0; data.len()];
     let pieces = (0..count as u32)
         .map(|index| Some(Piece::new(1, index, BLOCK_SIZE, BLOCK_SIZE).unwrap()))
@@ -71,6 +71,7 @@ fn pressure(failure: Option<ErrorKind>) -> io::Result<()> {
     let mut stats = SwarmStats {
         selected_bytes: meta.length,
         by_peer: vec![0],
+        addresses: vec![addr],
         ..Default::default()
     };
     let mut session = Session::new(Picker::new(pieces), &mut have, &mut stats);
@@ -147,7 +148,7 @@ fn pressure(failure: Option<ErrorKind>) -> io::Result<()> {
             }
             network.join().unwrap()?;
             assert_eq!(server.join().unwrap()?, meta.length);
-            storage.finish()?;
+            storage.finish(false)?;
             assert!(snapshot == data);
         }
         Ok(())

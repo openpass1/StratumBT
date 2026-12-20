@@ -1,4 +1,4 @@
-//! Base BEP 3 framing. No extension bits are advertised. Both the idle timeout
+//! Base BEP 3 framing. Extension negotiation is opt-in. Both the idle timeout
 //! and the total transfer deadline apply even to partially received frames.
 
 use std::{
@@ -10,9 +10,11 @@ use std::{
 use ring::rand::{SecureRandom, SystemRandom};
 
 use super::{BLOCK_SIZE, Block, V1, invalid};
+use crate::network::Scope;
 
 const HEADER: &[u8] = b"\x13BitTorrent protocol";
 pub(super) const IDLE: Duration = Duration::from_secs(10);
+pub(super) const PUBLIC_IDLE: Duration = Duration::from_secs(180);
 pub(super) const TRANSFER_LIMIT: Duration = Duration::from_secs(60);
 pub(super) const FRAME_CAPACITY: usize = BLOCK_SIZE as usize + 9;
 
@@ -32,19 +34,36 @@ pub(super) enum Event<'a> {
 pub(super) struct Connection {
     socket: TcpStream,
     deadline: Instant,
+    frame_idle: Duration,
     first: bool,
     choked: bool,
     have: Vec<bool>,
 }
 
-pub(super) fn local(addr: SocketAddr) -> io::Result<()> {
-    if !addr.ip().is_loopback() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "lab accepts loopback only",
-        ));
+pub(super) fn endpoints(scope: Scope, local: SocketAddr, remote: SocketAddr) -> io::Result<()> {
+    // An Internet connection behind NAT normally has a private local address.
+    // In the lab both ends must be loopback, regardless of the listening bind.
+    if scope == Scope::Loopback {
+        scope.check(local)?;
+    } else {
+        let ip = local.ip().to_canonical();
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || local.port() == 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
     }
-    Ok(())
+    scope.check(remote)
+}
+
+#[test]
+fn nat_allows_a_private_bind_but_never_a_private_public_peer() {
+    let nat = ([192, 168, 1, 2], 50000).into();
+    let peer = ([1, 1, 1, 1], 6881).into();
+    let local = ([127, 0, 0, 1], 6881).into();
+    assert!(endpoints(Scope::Public, nat, peer).is_ok());
+    assert!(endpoints(Scope::Public, peer, nat).is_err());
+    assert!(endpoints(Scope::Public, local, peer).is_err());
+    assert!(endpoints(Scope::Loopback, nat, local).is_err());
+    assert!(endpoints(Scope::Loopback, local, peer).is_err());
 }
 
 // Copy only the geometry needed to validate frames. No worker owns or borrows
@@ -69,14 +88,18 @@ impl From<&V1<'_>> for Geometry {
 }
 
 impl Geometry {
-    pub(super) fn handshake(&self) -> io::Result<[u8; 68]> {
+    pub(super) fn handshake(&self, peer_id: Option<[u8; 20]>) -> io::Result<[u8; 68]> {
         let mut hello = [0; 68];
         hello[..20].copy_from_slice(HEADER);
         hello[28..48].copy_from_slice(&self.info_hash);
-        hello[48..56].copy_from_slice(b"-SH0001-");
-        SystemRandom::new()
-            .fill(&mut hello[56..])
-            .map_err(|_| io::Error::other("peer ID generation failed"))?;
+        if let Some(id) = peer_id {
+            hello[48..].copy_from_slice(&id);
+        } else {
+            hello[48..56].copy_from_slice(b"-SH0001-");
+            SystemRandom::new()
+                .fill(&mut hello[56..])
+                .map_err(|_| io::Error::other("peer ID generation failed"))?;
+        }
         Ok(hello)
     }
 
@@ -125,6 +148,14 @@ fn frame(id: u8, fields: &[u32], payload: &[u8]) -> Vec<u8> {
 
 pub(super) const INTERESTED: &[u8] = &[0, 0, 0, 1, 2];
 
+pub(super) fn extension(id: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(6 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32 + 2).to_be_bytes());
+    frame.extend_from_slice(&[20, id]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
 pub(super) fn request(b: Block) -> Vec<u8> {
     frame(6, &[b.index, b.begin, b.len], &[])
 }
@@ -139,33 +170,54 @@ pub(super) fn have(index: u32) -> Vec<u8> {
 
 impl Connection {
     pub(super) fn connect(addr: SocketAddr, meta: &V1<'_>) -> io::Result<Self> {
-        local(addr)?;
+        if !Scope::Loopback.allows(addr) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         Self::open(
             TcpStream::connect_timeout(&addr, IDLE)?,
             meta,
             true,
             TRANSFER_LIMIT,
+            Scope::Loopback,
+            None,
         )
     }
 
-    pub(super) fn accept(stream: TcpStream, meta: &V1<'_>, limit: Duration) -> io::Result<Self> {
-        Self::open(stream, meta, false, limit)
+    pub(super) fn accept(
+        stream: TcpStream,
+        meta: &V1<'_>,
+        limit: Duration,
+        scope: Scope,
+        peer_id: Option<[u8; 20]>,
+    ) -> io::Result<Self> {
+        Self::open(stream, meta, false, limit, scope, peer_id)
     }
 
-    fn open(socket: TcpStream, meta: &V1<'_>, outgoing: bool, limit: Duration) -> io::Result<Self> {
-        local(socket.local_addr()?)?;
-        local(socket.peer_addr()?)?;
+    fn open(
+        socket: TcpStream,
+        meta: &V1<'_>,
+        outgoing: bool,
+        limit: Duration,
+        scope: Scope,
+        peer_id: Option<[u8; 20]>,
+    ) -> io::Result<Self> {
+        endpoints(scope, socket.local_addr()?, socket.peer_addr()?)?;
         socket.set_nodelay(true)?;
         let mut peer = Self {
             socket,
             deadline: Instant::now()
                 .checked_add(limit)
                 .ok_or_else(|| invalid("invalid connection deadline"))?,
+            frame_idle: if scope == Scope::Public {
+                PUBLIC_IDLE
+            } else {
+                IDLE
+            },
             first: true,
             choked: true,
             have: vec![false; meta.hashes.len()],
         };
-        let hello = Geometry::from(meta).handshake()?;
+        let hello = Geometry::from(meta).handshake(peer_id)?;
         if outgoing {
             peer.write_all(&hello)?;
         }
@@ -241,7 +293,9 @@ impl Connection {
     fn frame_len(&mut self) -> io::Result<Option<usize>> {
         let mut header = [0; 4];
         loop {
-            match self.read(&mut header) {
+            self.socket
+                .set_read_timeout(Some(self.remaining(self.frame_idle)?))?;
+            match self.socket.read(&mut header) {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
                     self.read_exact(&mut header[n..])?;
@@ -253,7 +307,7 @@ impl Connection {
         }
     }
 
-    fn remaining(&self) -> io::Result<Duration> {
+    fn remaining(&self, idle: Duration) -> io::Result<Duration> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(io::Error::new(
@@ -261,20 +315,20 @@ impl Connection {
                 "transfer deadline expired",
             ));
         }
-        Ok(IDLE.min(left))
+        Ok(idle.min(left))
     }
 }
 
 impl Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        self.socket.set_read_timeout(Some(self.remaining(IDLE)?))?;
         self.socket.read(buf)
     }
 }
 
 impl Write for Connection {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.set_write_timeout(Some(self.remaining(IDLE)?))?;
         self.socket.write(buf)
     }
 

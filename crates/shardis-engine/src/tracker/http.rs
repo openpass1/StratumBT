@@ -1,24 +1,54 @@
 //! BEP 3, 7 and 23 HTTP announces. The parent validates the URL and
-//! filters returned endpoints. No DNS lookups, redirects or proxies.
+//! supplies pinned endpoints. Keep the original URL for Host, SNI and TLS.
 use std::{
     fmt::Write,
     io,
     net::{IpAddr, SocketAddr},
-    thread,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
-use reqwest::{Client, ClientBuilder, StatusCode};
+use reqwest::{
+    Client, ClientBuilder, StatusCode,
+    dns::{Addrs, Name, Resolve, Resolving},
+};
 use url::Url;
 
 use super::{Announce, Event, Reply, compact, invalid};
-use crate::bencode::{Value, parse};
+use crate::{
+    bencode::{Value, parse},
+    network::cancel,
+};
 
 const BODY_LIMIT: usize = 128 * 1024;
 
-pub(super) fn announce(url: &Url, request: &Announce, timeout: Duration) -> io::Result<Reply> {
-    send(url, request, timeout, Client::builder())
+pub(super) fn announce(
+    url: &Url,
+    request: &Announce,
+    timeout: Duration,
+    remotes: Vec<SocketAddr>,
+    stop: &AtomicBool,
+) -> io::Result<Reply> {
+    send(url, request, timeout, remotes, stop, Client::builder())
+}
+
+// A conventional override falls back to system DNS for unexpected names.
+// This per-announce resolver has no fallback, even on a connection retry.
+struct Pinned {
+    name: String,
+    addresses: Vec<SocketAddr>,
+}
+
+impl Resolve for Pinned {
+    fn resolve(&self, name: Name) -> Resolving {
+        let result = if self.name.eq_ignore_ascii_case(name.as_str()) {
+            Ok(Box::new(self.addresses.clone().into_iter()) as Addrs)
+        } else {
+            Err(invalid("unexpected tracker hostname").into())
+        };
+        Box::pin(std::future::ready(result))
+    }
 }
 
 // Preserve the tracker-specific query and encode the identifiers directly
@@ -56,20 +86,16 @@ fn send(
     url: &Url,
     request: &Announce,
     timeout: Duration,
+    remotes: Vec<SocketAddr>,
+    stop: &AtomicBool,
     builder: ClientBuilder,
 ) -> io::Result<Reply> {
+    let pins = Arc::new(Pinned {
+        name: super::endpoint(url)?.0.to_owned(),
+        addresses: remotes,
+    });
     let url = target(url, request);
-    // Allow calls from an existing runtime without nesting block_on or
-    // leaving a background HTTP worker alive when this announce finishes.
-    thread::Builder::new()
-        .spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(exchange(builder, url, timeout))
-        })?
-        .join()
-        .map_err(|_| io::Error::other("tracker worker stopped"))?
+    cancel::run(stop, exchange(builder, url, timeout, pins))
 }
 
 // A reqwest::Error may contain the passkey, info_hash and peer_id. Never
@@ -82,10 +108,16 @@ fn transport(error: reqwest::Error) -> io::Error {
     }
 }
 
-async fn exchange(builder: ClientBuilder, url: Url, timeout: Duration) -> io::Result<Reply> {
+async fn exchange(
+    builder: ClientBuilder,
+    url: Url,
+    timeout: Duration,
+    pins: Arc<Pinned>,
+) -> io::Result<Reply> {
     let client = builder
         .tls_backend_rustls()
         .tls_sslkeylogfile(false)
+        .dns_resolver(pins.clone())
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -99,6 +131,12 @@ async fn exchange(builder: ClientBuilder, url: Url, timeout: Duration) -> io::Re
         .build()
         .map_err(transport)?;
     let mut response = client.get(url).send().await.map_err(transport)?;
+    if !response
+        .remote_addr()
+        .is_some_and(|remote| pins.addresses.contains(&remote))
+    {
+        return Err(invalid("unexpected tracker endpoint"));
+    }
     if response.status() != StatusCode::OK {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -195,7 +233,8 @@ mod tests {
     };
     use std::{
         io::{BufRead, BufReader, Write},
-        net::{Ipv4Addr, TcpListener},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        thread,
         time::Instant,
     };
 
@@ -206,6 +245,23 @@ mod tests {
     const KEY: &[u8] = include_bytes!("../../tests/fixtures/loopback-test-key.der");
     const MATCH: &[u8] = include_bytes!("../../tests/fixtures/127.0.0.1.der");
     const WRONG: &[u8] = include_bytes!("../../tests/fixtures/127.0.0.2.der");
+
+    fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
+        let deadline = Instant::now() + LIMIT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(LIMIT))?;
+        stream.set_write_timeout(Some(LIMIT))?;
+        Ok(stream)
+    }
 
     fn tls(cert: &'static [u8], trust_test_ca: bool) -> io::Result<Reply> {
         let config = ServerConfig::builder_with_provider(
@@ -235,27 +291,21 @@ mod tests {
                         &url,
                         &request,
                         LIMIT,
+                        vec![listener.local_addr()?],
+                        &AtomicBool::new(false),
                         Client::builder().tls_certs_only([ca]),
                     )
                 } else {
-                    announce(&url, &request, LIMIT)
+                    announce(
+                        &url,
+                        &request,
+                        LIMIT,
+                        vec![listener.local_addr()?],
+                        &AtomicBool::new(false),
+                    )
                 }
             });
-            let deadline = Instant::now() + LIMIT;
-            let stream = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(LIMIT))?;
-            stream.set_write_timeout(Some(LIMIT))?;
+            let stream = accept(&listener)?;
             let connection = ServerConnection::new(config.into()).unwrap();
             let mut socket = StreamOwned::new(connection, stream);
             let mut reader = BufReader::new(&mut socket);
@@ -282,6 +332,44 @@ mod tests {
             }
             drop(socket);
             client.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn http_uses_only_the_pinned_endpoint_and_preserves_host() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let remote = listener.local_addr()?;
+        let url = Url::parse(&format!(
+            "http://tracker.invalid:{}/announce",
+            remote.port()
+        ))
+        .unwrap();
+        let request = Announce::new([0xab; 20], 6881, 1000)?;
+        listener.set_nonblocking(true)?;
+        thread::scope(|scope| {
+            let client = scope
+                .spawn(|| announce(&url, &request, LIMIT, vec![remote], &AtomicBool::new(false)));
+            let mut socket = accept(&listener)?;
+            let mut host = None;
+            for line in BufReader::new(&socket).lines() {
+                let line = line?.to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("host: ") {
+                    host = Some(value.to_owned());
+                }
+            }
+            assert_eq!(host.unwrap(), format!("tracker.invalid:{}", remote.port()));
+            let body = b"d8:intervali100e5:peers0:e";
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )?;
+            socket.write_all(body)?;
+            assert_eq!(client.join().unwrap()?.interval, Duration::from_secs(100));
+            Ok(())
         })
     }
 

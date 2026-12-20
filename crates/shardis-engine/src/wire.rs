@@ -1,4 +1,4 @@
-//! BEP 3 interoperability on loopback. Use a worker thread, trusted v1
+//! BEP 3 interoperability. Use a worker thread, trusted v1
 //! metadata and exclusively owned files. No paths come from a peer.
 
 #[path = "wire_codec.rs"]
@@ -8,7 +8,7 @@ mod net;
 #[path = "swarm.rs"]
 mod swarm;
 
-pub use swarm::{DiskResult, DiskVerified, SwarmOptions, SwarmResult, SwarmStats};
+pub use swarm::{DiskResult, DiskVerified, Progress, SwarmOptions, SwarmResult, SwarmStats};
 
 use std::{
     fs::File,
@@ -18,6 +18,7 @@ use std::{
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
+use crate::network::Scope;
 use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 use codec::{Connection, Event, FRAME_CAPACITY};
 
@@ -35,7 +36,7 @@ fn invalid(message: &'static str) -> io::Error {
 /// original bencoded info dictionary. This module never constructs one.
 #[derive(Clone, Copy, Debug)]
 pub struct V1<'a> {
-    info_hash: [u8; 20],
+    pub(crate) info_hash: [u8; 20],
     length: u64,
     piece_size: u32,
     hashes: &'a [[u8; 20]],
@@ -272,14 +273,20 @@ impl Verified<'_> {
         stream: TcpStream,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
     ) -> io::Result<u64> {
-        self.meta
-            .serve(stream, &self.have, codec::TRANSFER_LIMIT, |peer, b| {
+        self.meta.serve(
+            stream,
+            &self.have,
+            codec::TRANSFER_LIMIT,
+            Scope::Loopback,
+            None,
+            |peer, b| {
                 // Only bounded snapshots can reach this path.
                 let start = self.meta.offset(b) as usize;
                 let block = &self.bytes[start..start + b.len as usize];
                 reserve(b.len)?;
                 peer.send_block(b, block)
-            })
+            },
+        )
     }
 }
 
@@ -290,9 +297,11 @@ impl V1<'_> {
         stream: TcpStream,
         have: &[bool],
         limit: std::time::Duration,
+        scope: Scope,
+        peer_id: Option<[u8; 20]>,
         mut send: impl FnMut(&mut Connection, Block) -> io::Result<()>,
     ) -> io::Result<u64> {
-        let mut peer = Connection::accept(stream, self, limit)?;
+        let mut peer = Connection::accept(stream, self, limit, scope, peer_id)?;
         peer.advertise(have)?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;

@@ -1,15 +1,17 @@
-//! BEP 15 on loopback. Keep the same socket across connect and announce so
+//! BEP 15. Keep the same socket across connect and announce so
 //! the tracker sees the same source address and port for both transactions.
 use std::{
     io::{self, ErrorKind},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
 use url::{Position, Url};
 
-use super::{Announce, Event, Reply, address, compact, invalid};
+use super::{Announce, Event, Reply, compact, invalid};
+use crate::network::cancel;
 
 const PROTOCOL_ID: [u8; 8] = 0x41727101980_u64.to_be_bytes();
 const RETRY: Duration = Duration::from_secs(15);
@@ -60,13 +62,15 @@ fn receive(
     packet: &[u8],
     buffer: &mut [u8],
     until: Instant,
+    stop: &AtomicBool,
 ) -> io::Result<Option<usize>> {
     loop {
+        cancel::check(stop)?;
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
         }
-        socket.set_read_timeout(Some(remaining))?;
+        socket.set_read_timeout(Some(remaining.min(cancel::POLL)))?;
         let n = match socket.recv(buffer) {
             Ok(n) => n,
             Err(e)
@@ -115,24 +119,42 @@ fn parse_reply(reply: &[u8], v6: bool) -> io::Result<Reply> {
     })
 }
 
-pub(super) fn announce(url: &Url, request: &Announce, timeout: Duration) -> io::Result<Reply> {
-    let deadline = Instant::now() + timeout;
-    let remote = address(url)?;
-    let local = if remote.is_ipv6() {
-        IpAddr::V6(Ipv6Addr::LOCALHOST)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+fn connect(remote: SocketAddr) -> io::Result<UdpSocket> {
+    let local = match (remote.is_ipv6(), remote.ip().is_loopback()) {
+        (true, true) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        (false, true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        (true, false) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        (false, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
     };
     let socket = UdpSocket::bind((local, 0))?;
-    socket.connect(remote)?; // Only accept datagrams from this endpoint.
+    socket.connect(remote)?; // Only accept datagrams from this numeric endpoint.
+    Ok(socket)
+}
+
+pub(super) fn announce(
+    url: &Url,
+    request: &Announce,
+    timeout: Duration,
+    remotes: &[SocketAddr],
+    stop: &AtomicBool,
+) -> io::Result<Reply> {
+    let deadline = Instant::now() + timeout;
+    // Try another approved address if this family has no local route.
+    // Once connected, reuse the exact same address across BEP 15 retries.
+    let socket = remotes
+        .iter()
+        .find_map(|&remote| connect(remote).ok())
+        .ok_or_else(|| io::Error::new(ErrorKind::NotConnected, "cannot connect to UDP tracker"))?;
+    let remote = socket.peer_addr()?;
     let exchange = |packet: &[u8], buffer: &mut [u8], until: Instant| {
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
         }
-        socket.set_write_timeout(Some(remaining))?;
+        cancel::check(stop)?;
+        socket.set_write_timeout(Some(remaining.min(cancel::POLL)))?;
         socket.send(packet)?;
-        receive(&socket, packet, buffer, until)
+        receive(&socket, packet, buffer, until, stop)
     };
     transactions(
         url,
@@ -189,6 +211,33 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn udp_uses_only_the_pinned_socket_for_both_exchanges() -> io::Result<()> {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let remote = server.local_addr()?;
+        let timeout = Duration::from_secs(3);
+        server.set_read_timeout(Some(timeout))?;
+        let url = Url::parse(&format!("udp://tracker.invalid:{}/announce", remote.port())).unwrap();
+        let request = Announce::new([1; 20], 1234, 4096)?;
+        std::thread::scope(|scope| {
+            let client = scope
+                .spawn(|| announce(&url, &request, timeout, &[remote], &AtomicBool::new(false)));
+            let mut buffer = [0; 512];
+            let (len, peer) = server.recv_from(&mut buffer)?;
+            assert_eq!(len, 16);
+            server.send_to(&[&buffer[8..16], &[3; 8]].concat(), peer)?;
+            let (_, next) = server.recv_from(&mut buffer)?;
+            assert_eq!(peer, next);
+            assert_eq!(buffer[..8], [3; 8]);
+            server.send_to(
+                &[&buffer[8..16], &60u32.to_be_bytes(), &[0; 8]].concat(),
+                peer,
+            )?;
+            assert_eq!(client.join().unwrap()?.interval, Duration::from_secs(60));
+            Ok(())
+        })
+    }
 
     #[test]
     fn retries_lost_datagrams_and_renews_an_expired_connection() -> io::Result<()> {

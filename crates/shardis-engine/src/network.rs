@@ -1,16 +1,17 @@
 //! Network boundaries shared by discovery, metadata, TCP and peer exchange.
 //! The default is still a self-contained lab. Public mode never falls back
 //! to local addresses, including in the presence of DNS rebinding.
+pub(crate) mod cancel;
 use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,6 +120,19 @@ impl Scope {
     /// Resolve once and connect only to one of the returned addresses.
     /// The OS resolver can outlast the caller. Bound even abandoned workers.
     pub fn resolve(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_with_stop(host, port, timeout, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn resolve_with_stop(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> io::Result<Vec<SocketAddr>> {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.validate_host(host, port)?;
         let host = bare(host);
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -151,9 +165,23 @@ impl Scope {
                 });
                 let _ = tx.send(addresses);
             })?;
-        let addresses = rx
-            .recv_timeout(timeout)
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let started = Instant::now();
+        let addresses = loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(list) => break list?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
         if addresses.is_empty() {
             return Err(denied());
         }
@@ -163,10 +191,18 @@ impl Scope {
 
 /// Called by the coordinator. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
-    fn peers(&self, _peers: &[Peer]) {}
-    fn downloaded(&self, _bytes: u32) -> Duration {
-        Duration::ZERO
+    /// Additional candidates since the last call, subject to the same scope and capacity checks.
+    fn candidates(&self) -> Vec<SocketAddr> {
+        Vec::new()
     }
+    fn exhausted(&self) {}
+    fn peers(&self, _peers: &[Peer]) {}
+    fn can_request(&self) -> bool {
+        true
+    }
+    fn requested(&self, _bytes: u32) {}
+    fn downloaded(&self, _block: crate::pieces::Block) {}
+    fn corrupt(&self, _source: SocketAddr) {}
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Peer {

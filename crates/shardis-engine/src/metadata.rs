@@ -7,12 +7,16 @@ pub use seed::serve_one;
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
-use crate::bencode::{MAX_BYTES, Value, parse, prefix};
+use crate::{
+    bencode::{MAX_BYTES, Value, parse, prefix},
+    network::{Scope, cancel},
+};
 
 const BLOCK: usize = 16 * 1024;
 const MAX_FRAME: usize = 64 * 1024;
@@ -25,16 +29,6 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-fn local(address: SocketAddr) -> io::Result<()> {
-    if !address.ip().is_loopback() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "metadata lab accepts loopback only",
-        ));
-    }
-    Ok(())
-}
-
 fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
@@ -42,34 +36,27 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| ErrorKind::TimedOut.into())
 }
 
-// Unix reports a socket timeout as WouldBlock. Always expose TimedOut to
-// the caller, including for a partial length prefix or a stalled handshake.
-fn socket_error(error: io::Error) -> io::Error {
-    if error.kind() == ErrorKind::WouldBlock {
-        ErrorKind::TimedOut.into()
-    } else {
-        error
-    }
-}
-
-struct Peer {
+struct Peer<'a> {
     socket: TcpStream,
     deadline: Instant,
+    stop: Option<&'a AtomicBool>,
 }
 
-impl Read for Peer {
+impl Read for Peer<'_> {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.socket
-            .set_read_timeout(Some(remaining(self.deadline)?))?;
-        self.socket.read(data).map_err(socket_error)
+        self.poll(|socket, left| {
+            socket.set_read_timeout(Some(left))?;
+            socket.read(data)
+        })
     }
 }
 
-impl Write for Peer {
+impl Write for Peer<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.socket
-            .set_write_timeout(Some(remaining(self.deadline)?))?;
-        self.socket.write(data).map_err(socket_error)
+        self.poll(|socket, left| {
+            socket.set_write_timeout(Some(left))?;
+            socket.write(data)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -77,13 +64,45 @@ impl Write for Peer {
     }
 }
 
-impl Peer {
-    fn new(socket: TcpStream, deadline: Instant) -> io::Result<Self> {
-        local(socket.local_addr()?)?;
-        local(socket.peer_addr()?)?;
+impl<'a> Peer<'a> {
+    // read_exact and write_all retry Interrupted. Return ConnectionAborted
+    // inside these adapters and map the stop flag at the fetch boundary.
+    fn poll<T>(
+        &mut self,
+        mut io: impl FnMut(&mut TcpStream, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            let mut left = remaining(self.deadline)?;
+            if let Some(stop) = self.stop {
+                if stop.load(Ordering::Acquire) {
+                    return Err(ErrorKind::ConnectionAborted.into());
+                }
+                left = left.min(cancel::POLL);
+            }
+            match io(&mut self.socket, left) {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
+                result => return result,
+            }
+        }
+    }
+
+    fn new(
+        scope: Scope,
+        socket: TcpStream,
+        deadline: Instant,
+        stop: Option<&'a AtomicBool>,
+    ) -> io::Result<Self> {
+        if scope == Scope::Loopback {
+            scope.check(socket.local_addr()?)?;
+        }
+        scope.check(socket.peer_addr()?)?;
         socket.set_nonblocking(false)?;
         socket.set_nodelay(true)?;
-        Ok(Self { socket, deadline })
+        Ok(Self {
+            socket,
+            deadline,
+            stop,
+        })
     }
 
     fn handshake(
@@ -132,7 +151,7 @@ impl Peer {
     }
 
     // EOF is clean only at a frame boundary. Never size a buffer from a peer.
-    fn frame<'a>(&mut self, buffer: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
+    fn frame<'b>(&mut self, buffer: &'b mut [u8]) -> io::Result<Option<&'b [u8]>> {
         let mut prefix = [0; 4];
         match self.read_exact(&mut prefix[..1]) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
@@ -251,12 +270,51 @@ pub fn fetch(
     peer_id: [u8; 20],
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
-    local(peer)?;
+    fetch_in(Scope::Loopback, peer, hash, peer_id, timeout)
+}
+
+/// Fetch metadata from a pre-resolved numeric endpoint in the chosen scope.
+/// A public client can have a private local address behind NAT.
+pub fn fetch_in(
+    scope: Scope,
+    peer: SocketAddr,
+    hash: [u8; 20],
+    peer_id: [u8; 20],
+    timeout: Duration,
+) -> io::Result<Vec<u8>> {
+    fetch_in_with_stop(scope, peer, hash, peer_id, timeout, &AtomicBool::new(false))
+}
+
+pub(crate) fn fetch_in_with_stop(
+    scope: Scope,
+    peer: SocketAddr,
+    hash: [u8; 20],
+    peer_id: [u8; 20],
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> io::Result<Vec<u8>> {
+    cancel::check(stop)?;
+    scope.check(peer)?;
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ErrorKind::InvalidInput)?;
-    let socket = TcpStream::connect_timeout(&peer, remaining(deadline)?).map_err(socket_error)?;
-    let mut peer = Peer::new(socket, deadline)?;
+    let socket = cancel::run(stop, async {
+        let connection = tokio::net::TcpStream::connect(peer);
+        tokio::time::timeout(remaining(deadline)?, connection)
+            .await
+            .map_err(|_| ErrorKind::TimedOut)??
+            .into_std()
+    })?;
+    if socket.peer_addr()? != peer {
+        return Err(invalid("unexpected metadata endpoint"));
+    }
+    let peer = Peer::new(scope, socket, deadline, Some(stop))?;
+    let result = receive(peer, hash, peer_id);
+    cancel::check(stop)?;
+    result
+}
+
+fn receive(mut peer: Peer<'_>, hash: [u8; 20], peer_id: [u8; 20]) -> io::Result<Vec<u8>> {
     peer.handshake(hash, peer_id, None)?;
     let mut transfer = Transfer::default();
     let mut buffer = vec![0; MAX_FRAME];
@@ -273,7 +331,7 @@ pub fn fetch(
                 if digest(&SHA1_FOR_LEGACY_USE_ONLY, &transfer.info).as_ref() != hash {
                     return Err(invalid("metadata info hash mismatch"));
                 }
-                remaining(deadline)?;
+                remaining(peer.deadline)?;
                 return Ok(transfer.info);
             }
             _ => {} // keepalive, bitfield, non-metadata or unknown extension

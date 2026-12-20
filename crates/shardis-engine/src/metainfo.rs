@@ -1,6 +1,9 @@
 //! Verified BEP 9 metadata. This module never opens files. The caller must
 //! still verify the chosen directory, file identities and overwrite consent.
 
+mod torrent;
+pub use torrent::TorrentFile;
+
 use std::{io, str};
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};

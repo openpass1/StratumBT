@@ -21,9 +21,10 @@ use std::{
 };
 
 use crate::{
+    network::Network,
     picker::Picker,
     pieces::Piece,
-    storage::{Part, Storage},
+    storage::{FileIo, Layout, Part, Storage},
 };
 
 use super::{V1, Verified, codec, invalid};
@@ -31,7 +32,7 @@ use super::{V1, Verified, codec, invalid};
 // One contributor bit per connection in Session.
 const MAX_PEERS: usize = u32::BITS as usize;
 
-/// Limits for a single loopback transfer. Set `stop` to true to interrupt a
+/// Limits for a single transfer (loopback by default). Set `stop` to true to interrupt a
 /// running call. Always wait for its return before reusing the files.
 #[derive(Clone, Debug)]
 pub struct SwarmOptions {
@@ -39,6 +40,7 @@ pub struct SwarmOptions {
     pub timeout: Duration,
     pub request_timeout: Duration,
     pub stop: Arc<AtomicBool>,
+    pub network: Network,
 }
 
 impl Default for SwarmOptions {
@@ -47,6 +49,7 @@ impl Default for SwarmOptions {
             timeout: codec::TRANSFER_LIMIT,
             request_timeout: Duration::from_secs(5),
             stop: Arc::default(),
+            network: Network::default(),
         }
     }
 }
@@ -71,6 +74,21 @@ impl Clock<'_> {
     }
 }
 
+/// Live progress measured only in selected bytes. File slots use original
+/// torrent indices, including zeroes for padding and skipped files. A bit in
+/// `have` requires a successful full-piece checksum, including scratch bytes.
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub checking: bool,
+    pub checked_bytes: u64,
+    pub selected_bytes: u64,
+    pub verified_bytes: u64,
+    /// Full piece lengths, including the unselected part of boundary pieces.
+    pub verified_piece_bytes: u64,
+    pub file_progress: Vec<u64>,
+    pub have: Vec<bool>,
+}
+
 /// Payload counters exclude protocol headers. Verified useful bytes and
 /// bytes received over the wire are deliberately separate.
 #[derive(Debug, Default)]
@@ -81,7 +99,9 @@ pub struct SwarmStats {
     pub reused_bytes: u64,
     /// Includes boundary bytes, late replies and retries.
     pub network_bytes: u64,
-    /// Received payload in the order of the input peer addresses.
+    /// Initial addresses followed by additional peers discovered during exchange.
+    pub addresses: Vec<SocketAddr>,
+    /// Received payload in the order of `addresses`.
     pub by_peer: Vec<u64>,
     pub hash_failures: u32,
     pub peak_disk_jobs: usize,
@@ -123,8 +143,8 @@ impl Buffer<'_> {
 impl<'a> V1<'a> {
     /// Recheck the selected pieces first, then download only what is missing.
     /// Each unselected file needs separate scratch storage for boundary bytes.
-    /// This blocking lab API takes exclusively owned, already authorized files.
-    /// Supply at most 32 distinct loopback endpoints, or none for an offline
+    /// This blocking API takes exclusively owned, already authorized files.
+    /// Supply at most 32 distinct permitted endpoints, or none for an offline
     /// check. A failed or interrupted run may have partially written files.
     /// They must be checked again before any data is advertised.
     pub fn download_swarm(
@@ -134,8 +154,12 @@ impl<'a> V1<'a> {
         options: &SwarmOptions,
     ) -> io::Result<SwarmResult<'a>> {
         let mut bytes = vec![0; self.snapshot_len()?];
-        let (have, stats) =
-            self.transfer(peers, files, options, &mut Buffer::Snapshot(&mut bytes))?;
+        let (have, stats) = self.transfer(
+            Some(peers),
+            disk::Target::Files(Storage::new(self.length, files)?),
+            options,
+            &mut Buffer::Snapshot(&mut bytes),
+        )?;
         Ok(SwarmResult {
             verified: Verified {
                 meta: *self,
@@ -159,13 +183,83 @@ impl<'a> V1<'a> {
     ) -> io::Result<DiskResult<'a>> {
         let layout = files.iter().map(|p| (p.len, p.selected)).collect();
         let mut scratch = vec![0; self.piece_len(0)? as usize];
-        let (have, stats) =
-            self.transfer(peers, files, options, &mut Buffer::Disk(&mut scratch))?;
+        let (have, stats) = self.transfer(
+            Some(peers),
+            disk::Target::Files(Storage::new(self.length, files)?),
+            options,
+            &mut Buffer::Disk(&mut scratch),
+        )?;
         Ok(DiskResult {
             verified: DiskVerified {
                 meta: *self,
                 have,
-                layout,
+                layout: seed::Source::Files(layout),
+                scope: options.network.scope,
+                peer_id: options.network.peer_id,
+                upload_timeout: codec::TRANSFER_LIMIT,
+            },
+            stats,
+        })
+    }
+
+    /// Recheck all selected pieces without starting a network worker. Missing
+    /// data is reported as incomplete, even if no selected piece is present.
+    /// Other disk errors are fatal. The caller owns all handle lifetimes.
+    pub fn check_storage(
+        &self,
+        layout: &Layout,
+        io: &dyn FileIo,
+        options: &SwarmOptions,
+        report: impl FnMut(&Progress),
+    ) -> io::Result<DiskResult<'a>> {
+        self.host_transfer(None, layout, io, options, report)
+    }
+
+    /// Recheck the authorized files, then fetch only missing pieces. The
+    /// borrowed progress view changes after each resume check, at the end of
+    /// checking, and on each newly verified piece. Callbacks run on this thread.
+    pub fn download_storage(
+        &self,
+        peers: &[SocketAddr],
+        layout: &Layout,
+        io: &dyn FileIo,
+        options: &SwarmOptions,
+        report: impl FnMut(&Progress),
+    ) -> io::Result<DiskResult<'a>> {
+        self.host_transfer(Some(peers), layout, io, options, report)
+    }
+
+    fn host_transfer(
+        &self,
+        peers: Option<&[SocketAddr]>,
+        layout: &Layout,
+        io: &dyn FileIo,
+        options: &SwarmOptions,
+        mut report: impl FnMut(&Progress),
+    ) -> io::Result<DiskResult<'a>> {
+        layout.validate(self.info_hash, self.length, io)?;
+        let target = disk::Target::Host {
+            layout,
+            io,
+            progress: Progress {
+                checking: true,
+                selected_bytes: layout.selected_bytes(),
+                file_progress: vec![0; layout.count()],
+                have: vec![false; self.hashes.len()],
+                ..Default::default()
+            },
+            report: &mut report,
+        };
+        let mut scratch = vec![0; self.piece_len(0)? as usize];
+        let (have, stats) =
+            self.transfer(peers, target, options, &mut Buffer::Disk(&mut scratch))?;
+        Ok(DiskResult {
+            verified: DiskVerified {
+                meta: *self,
+                have,
+                layout: seed::Source::Host(layout.clone()),
+                scope: options.network.scope,
+                peer_id: options.network.peer_id,
                 upload_timeout: codec::TRANSFER_LIMIT,
             },
             stats,
@@ -174,8 +268,8 @@ impl<'a> V1<'a> {
 
     fn transfer(
         &self,
-        peers: &[SocketAddr],
-        files: Vec<Part>,
+        peers: Option<&[SocketAddr]>,
+        mut storage: disk::Target<'_>,
         options: &SwarmOptions,
         buffer: &mut Buffer<'_>,
     ) -> io::Result<(Vec<bool>, SwarmStats)> {
@@ -184,6 +278,8 @@ impl<'a> V1<'a> {
             start: Instant::now(),
         };
         clock.check()?;
+        let check_only = peers.is_none();
+        let peers = peers.unwrap_or_default();
         if peers.len() > MAX_PEERS || options.request_timeout.is_zero() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -191,7 +287,7 @@ impl<'a> V1<'a> {
             ));
         }
         for (i, &peer) in peers.iter().enumerate() {
-            codec::local(peer)?;
+            options.network.scope.check(peer)?;
             if peer.port() == 0 || peers[..i].contains(&peer) {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
@@ -199,9 +295,9 @@ impl<'a> V1<'a> {
                 ));
             }
         }
-        let mut storage = Storage::new(self.length, files)?;
         let mut stats = SwarmStats {
             by_peer: vec![0; peers.len()],
+            addresses: peers.to_vec(),
             ..Default::default()
         };
         let mut pieces = Vec::with_capacity(self.hashes.len());
@@ -211,7 +307,7 @@ impl<'a> V1<'a> {
             let offset = self.piece_offset(i as u32);
             let slice = buffer.piece(*self, i as u32)?;
             let len = slice.len() as u32;
-            let selected = storage.selected(offset, len);
+            let selected = storage.selected(offset, len)?;
             if selected == 0 {
                 pieces.push(None);
                 continue;
@@ -227,6 +323,8 @@ impl<'a> V1<'a> {
             };
             piece.checked(check, valid);
             *present = piece.verified();
+            clock.check()?;
+            storage.checked(*self, i as u32, *present)?;
             stats.reused_bytes += u64::from(piece.progress());
             pieces.push(Some(piece));
         }
@@ -236,7 +334,29 @@ impl<'a> V1<'a> {
                 "select at least one data file",
             ));
         }
-        if stats.reused_bytes < stats.selected_bytes {
+        clock.check()?;
+        storage.checked_all();
+        clock.check()?;
+        if !check_only && stats.reused_bytes < stats.selected_bytes {
+            let initial;
+            let peers = if peers.is_empty()
+                && let Some(monitor) = &options.network.monitor
+            {
+                initial = monitor.candidates();
+                if initial.len() > MAX_PEERS {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                for (i, &peer) in initial.iter().enumerate() {
+                    options.network.scope.check(peer)?;
+                    if initial[..i].contains(&peer) {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                }
+                stats.by_peer.resize(initial.len(), 0);
+                &initial[..]
+            } else {
+                peers
+            };
             if peers.is_empty() {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
@@ -247,12 +367,9 @@ impl<'a> V1<'a> {
             disk::run(*self, &clock, peers, &mut session, &mut storage, buffer)?;
         }
         clock.check()?;
-        if peers.is_empty() && matches!(buffer, Buffer::Disk(_)) {
-            // Windows cannot flush read-only handles. No writes were possible.
-            storage.validate_complete()?;
-        } else {
-            storage.finish()?;
-        }
+        // Windows cannot flush read-only handles. No writes were possible
+        // for an offline disk check.
+        storage.finish(peers.is_empty() && matches!(buffer, Buffer::Disk(_)))?;
         clock.check()?;
         Ok((have, stats))
     }

@@ -1,4 +1,4 @@
-//! One bounded, outbound BEP 3 connection per local swarm peer.
+//! One bounded, outbound BEP 3 connection per swarm peer.
 //! Request ownership, per-block deadlines and retries live in the scheduler.
 
 use std::{io, net::SocketAddr};
@@ -8,7 +8,7 @@ use tokio::{
     net::{TcpStream, tcp::ReadHalf, tcp::WriteHalf},
     sync::mpsc,
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 use super::{
@@ -16,16 +16,21 @@ use super::{
     codec::{self, FRAME_CAPACITY, Geometry, IDLE},
     invalid,
 };
+use crate::{network::Scope, pex};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum Command {
     Request(Block),
     Cancel(Block),
     Have(u32),
+    /// Full snapshot of successfully handshaken peers, never raw hints.
+    Peers(Vec<SocketAddr>),
 }
 
 #[derive(Debug)]
 pub(super) enum Event {
+    Connected,
+    Peers(Vec<SocketAddr>),
     Bitfield(Vec<bool>),
     Have(u32),
     Choke,
@@ -35,12 +40,16 @@ pub(super) enum Event {
 }
 
 type Events = mpsc::Sender<(usize, Event)>;
+type Exchange = (pex::Receiver, pex::Publisher);
 
 pub(super) fn spawn(
     id: usize,
     addr: SocketAddr,
     meta: &V1<'_>,
     events: Events,
+    scope: Scope,
+    pex: bool,
+    peer_id: Option<[u8; 20]>,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let geometry = Geometry::from(meta);
     let (sender, commands) = mpsc::channel(64);
@@ -48,8 +57,11 @@ pub(super) fn spawn(
         let result = tokio::select! {
             _ = events.closed() => return,
             result = async {
-                let socket = timeout(IDLE, connect(addr, geometry)).await??;
-                session(id, socket, geometry, &events, commands).await
+                let (socket, exchange) = timeout(IDLE, connect(addr, geometry, scope, pex, peer_id)).await??;
+                if events.send((id, Event::Connected)).await.is_err() {
+                    return Ok(());
+                }
+                session(id, socket, geometry, &events, commands, exchange, scope).await
             } => result,
         };
         if let Err(error) = result {
@@ -59,19 +71,40 @@ pub(super) fn spawn(
     (sender, task)
 }
 
-async fn connect(addr: SocketAddr, geometry: Geometry) -> io::Result<TcpStream> {
-    codec::local(addr)?;
+async fn connect(
+    addr: SocketAddr,
+    geometry: Geometry,
+    scope: Scope,
+    pex: bool,
+    peer_id: Option<[u8; 20]>,
+) -> io::Result<(TcpStream, Option<Exchange>)> {
+    scope.check(addr)?;
     let mut socket = TcpStream::connect(addr).await?;
-    codec::local(socket.local_addr()?)?;
-    codec::local(socket.peer_addr()?)?;
+    let local = socket.local_addr()?;
+    let remote_addr = socket.peer_addr()?;
+    codec::endpoints(scope, local, remote_addr)?;
+    if addr != remote_addr {
+        return Err(invalid("unexpected TCP endpoint"));
+    }
     socket.set_nodelay(true)?;
-    let hello = geometry.handshake()?;
+    let mut hello = geometry.handshake(peer_id)?;
+    if pex {
+        hello[25] = 0x10;
+    }
     let mut remote = [0; 68];
     socket.write_all(&hello).await?;
     socket.read_exact(&mut remote).await?;
     codec::check_handshake(&hello, &remote)?;
+    let exchange = if pex && remote[25] & 0x10 != 0 {
+        socket
+            .write_all(&codec::extension(0, pex::HANDSHAKE))
+            .await?;
+        Some(pex::channel(scope, local, remote_addr))
+    } else {
+        None
+    };
     socket.write_all(codec::INTERESTED).await?;
-    Ok(socket)
+    Ok((socket, exchange))
 }
 
 async fn session(
@@ -80,15 +113,18 @@ async fn session(
     geometry: Geometry,
     events: &Events,
     commands: mpsc::Receiver<Command>,
+    exchange: Option<Exchange>,
+    scope: Scope,
 ) -> io::Result<()> {
+    let (receiver, publisher) = exchange.unzip();
     let (reader, writer) = socket.split();
     // Keep a single continuous reader. Selecting on each read_exact separately
     // would lose a partial prefix or payload when a command becomes ready.
-    let incoming = receive(reader, geometry, id, events);
+    let incoming = receive(reader, geometry, id, events, receiver, scope);
     tokio::pin!(incoming);
     tokio::select! {
         result = &mut incoming => result,
-        result = transmit(writer, geometry, commands) => {
+        result = transmit(writer, geometry, commands, publisher) => {
             // A seed may close right after its last block. A subsequent HAVE
             // can fail before that block gets through the bounded event queue.
             // Preserve read order up to EOF before reporting the write error.
@@ -107,20 +143,41 @@ async fn receive(
     geometry: Geometry,
     id: usize,
     events: &Events,
+    mut pex: Option<pex::Receiver>,
+    scope: Scope,
 ) -> io::Result<()> {
     let mut buffer = vec![0; FRAME_CAPACITY];
     let mut first = true;
     loop {
-        // Bound time for the whole frame even if the peer trickles bytes.
-        // Backpressure on event delivery does not consume the next deadline.
+        // A rate-limited public connection may wait for a keepalive. Once a
+        // frame starts, a single short deadline covers its remaining bytes.
+        let mut prefix = [0; 4];
+        let offset = if scope == Scope::Public {
+            timeout(codec::PUBLIC_IDLE, reader.read_exact(&mut prefix[..1])).await??;
+            1
+        } else {
+            0
+        };
         let len = timeout(IDLE, async {
-            let len = reader.read_u32().await? as usize;
+            reader.read_exact(&mut prefix[offset..]).await?;
+            let len = u32::from_be_bytes(prefix) as usize;
             reader
                 .read_exact(codec::frame_slice(&mut buffer, len)?)
                 .await?;
             Ok::<_, io::Error>(len)
         })
         .await??;
+        // An extended handshake may precede the initial bitfield. It must
+        // not consume the optional first BEP 3 message slot.
+        if let [20, data @ ..] = &buffer[..len]
+            && let Some(receiver) = &mut pex
+        {
+            let peers = receiver.receive(data, Instant::now())?;
+            if !peers.is_empty() && events.send((id, Event::Peers(peers))).await.is_err() {
+                return Ok(());
+            }
+            continue;
+        }
         let event = match geometry.decode(&mut first, &buffer[..len])? {
             codec::Event::Bitfield(bits) => Event::Bitfield(bits),
             codec::Event::Have(index) => Event::Have(index),
@@ -141,8 +198,23 @@ async fn transmit(
     mut writer: WriteHalf<'_>,
     geometry: Geometry,
     mut commands: mpsc::Receiver<Command>,
+    mut pex: Option<pex::Publisher>,
 ) -> io::Result<()> {
-    while let Some(command) = commands.recv().await {
+    loop {
+        let command = if let Some(publisher) = &mut pex {
+            tokio::select! {
+                command = commands.recv() => command,
+                (id, body) = publisher.next() => {
+                    timeout(IDLE, writer.write_all(&codec::extension(id, &body))).await??;
+                    continue;
+                }
+            }
+        } else {
+            commands.recv().await
+        };
+        let Some(command) = command else {
+            return Ok(());
+        };
         let data = match command {
             Command::Request(b) => {
                 geometry.validate_block(b)?;
@@ -156,10 +228,15 @@ async fn transmit(
                 geometry.validate_piece(index)?;
                 codec::have(index)
             }
+            Command::Peers(peers) => {
+                if let Some(publisher) = &mut pex {
+                    publisher.replace(peers);
+                }
+                continue;
+            }
         };
         timeout(IDLE, writer.write_all(&data)).await??;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -180,18 +257,28 @@ mod tests {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let hashes = [[1; 20], [2; 20]];
             let spec = V1::new([3; 20], 16386, 16384, &hashes)?;
-            let (sender, events) = mpsc::channel(1);
-            let (commands, task) = spawn(7, listener.local_addr()?, &spec, sender);
+            let (sender, mut events) = mpsc::channel(1);
+            let (commands, task) = spawn(
+                7,
+                listener.local_addr()?,
+                &spec,
+                sender,
+                Scope::Loopback,
+                false,
+                None,
+            );
             let (mut peer, _) = listener.accept().await?;
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
             assert_eq!(hello[28..48], [3; 20]);
+            assert_eq!(hello[20..28], [0; 8]);
             hello[48..].fill(4);
             peer.write_all(&hello[..7]).await?;
             peer.write_all(&hello[7..]).await?;
             let mut interested = [0; 5];
             peer.read_exact(&mut interested).await?;
             assert_eq!(interested, [0, 0, 0, 1, 2]);
+            assert!(matches!(events.recv().await, Some((7, Event::Connected))));
             Ok(Self {
                 peer,
                 commands,
@@ -296,8 +383,9 @@ mod tests {
             let geometry = Geometry::from(&spec);
             let (sender, mut events) = mpsc::channel(1);
             let (commands, receiver) = mpsc::channel(1);
-            let task =
-                tokio::spawn(async move { session(7, local, geometry, &sender, receiver).await });
+            let task = tokio::spawn(async move {
+                session(7, local, geometry, &sender, receiver, None, Scope::Loopback).await
+            });
             peer.write_all(&[0, 0, 0, 1, 1]).await?;
             peer.write_all(&[0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, 42, 24])
                 .await?;

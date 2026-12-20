@@ -8,7 +8,10 @@ use std::{
 };
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-use shardis_engine::metadata::{fetch, serve_one};
+use shardis_engine::{
+    metadata::{fetch, fetch_in, serve_one},
+    network::Scope,
+};
 
 const ID: [u8; 20] = *b"-SH0001-abcdefghijkl";
 const LIMIT: Duration = Duration::from_secs(5);
@@ -296,6 +299,10 @@ fn loopback_only_and_a_silent_peer_times_out() -> io::Result<()> {
     let denied = fetch(remote, [2; 20], ID, LIMIT).unwrap_err();
     assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let public = fetch_in(Scope::Public, listener.local_addr()?, [2; 20], ID, LIMIT).unwrap_err();
+    assert_eq!(public.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     for timeout in [Duration::ZERO, Duration::from_millis(100)] {
         let start = Instant::now();
         let result = fetch(listener.local_addr()?, [2; 20], ID, timeout);

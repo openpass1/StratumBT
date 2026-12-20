@@ -10,15 +10,104 @@ use std::{
 
 use tokio::{runtime::Builder, sync::mpsc};
 
-use super::{Buffer, Clock, V1, session::Session};
+use super::{Buffer, Clock, Progress, V1, session::Session};
 use crate::{
     pieces::{Check, Request},
-    storage::Storage,
+    storage::{FileIo, Layout, Storage},
 };
 
 // One credit covers a queued operation, the running operation or a completion
 // still waiting to be processed. The network stops reading events at this cap.
 pub(super) const CAPACITY: usize = 16;
+
+// Host callbacks run exclusively on the caller's disk thread. Neither the
+// network runtime nor its pending messages can retain the host's storage.
+pub(super) enum Target<'a> {
+    Files(Storage),
+    Host {
+        layout: &'a Layout,
+        io: &'a dyn FileIo,
+        progress: Progress,
+        report: &'a mut dyn FnMut(&Progress),
+    },
+}
+
+impl Target<'_> {
+    pub(super) fn selected(&self, offset: u64, len: u32) -> io::Result<u32> {
+        match self {
+            Self::Files(storage) => Ok(storage.selected(offset, len)),
+            Self::Host { layout, .. } => layout.selected(offset, len, |_, _| {}),
+        }
+    }
+
+    pub(super) fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Files(storage) => storage.read(offset, buf),
+            Self::Host { layout, io, .. } => layout.read(*io, offset, buf),
+        }
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Files(storage) => storage.write(offset, data),
+            Self::Host { layout, io, .. } => layout.write(*io, offset, data),
+        }
+    }
+
+    pub(super) fn checked(&mut self, meta: V1<'_>, index: u32, valid: bool) -> io::Result<()> {
+        let Self::Host {
+            layout,
+            progress,
+            report,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let present = &mut progress.have[index as usize];
+        if *present {
+            return Ok(());
+        }
+        let bytes = layout.selected(
+            meta.piece_offset(index),
+            meta.piece_len(index)?,
+            |id, size| {
+                if valid {
+                    progress.file_progress[id] += size;
+                }
+            },
+        )?;
+        if progress.checking {
+            progress.checked_bytes += u64::from(bytes);
+        }
+        if valid {
+            *present = true;
+            progress.verified_bytes += u64::from(bytes);
+            progress.verified_piece_bytes += u64::from(meta.piece_len(index)?);
+        }
+        report(progress);
+        Ok(())
+    }
+
+    pub(super) fn checked_all(&mut self) {
+        if let Self::Host {
+            progress, report, ..
+        } = self
+        {
+            progress.checking = false;
+            report(progress);
+        }
+    }
+
+    pub(super) fn finish(&mut self, read_only: bool) -> io::Result<()> {
+        match self {
+            Self::Files(storage) if read_only => storage.validate_complete(),
+            Self::Files(storage) => storage.finish(),
+            // The desktop finalizes each file under its own close barrier.
+            Self::Host { .. } => Ok(()),
+        }
+    }
+}
 
 enum Job {
     Write(Request, Vec<u8>),
@@ -89,7 +178,7 @@ impl Queue {
 fn execute(
     meta: V1<'_>,
     job: Job,
-    storage: &mut Storage,
+    storage: &mut Target<'_>,
     buffer: &mut Buffer<'_>,
 ) -> io::Result<Done> {
     match job {
@@ -111,7 +200,7 @@ pub(super) fn run(
     clock: &Clock<'_>,
     peers: &[SocketAddr],
     session: &mut Session<'_>,
-    storage: &mut Storage,
+    storage: &mut Target<'_>,
     buffer: &mut Buffer<'_>,
 ) -> io::Result<()> {
     let (queue, Worker { jobs, reports }) = channel();
@@ -130,7 +219,16 @@ pub(super) fn run(
             }
             let result = clock
                 .check()
-                .and_then(|_| execute(meta, job, storage, buffer));
+                .and_then(|_| execute(meta, job, storage, buffer))
+                .and_then(|done| {
+                    clock.check()?;
+                    if let Done::Checked(check, true) = &done
+                        && !reports.is_closed()
+                    {
+                        storage.checked(meta, check.index(), true)?;
+                    }
+                    Ok(done)
+                });
             let failed = result.is_err();
             if reports.try_send(result).is_err() || failed {
                 break;

@@ -2,6 +2,9 @@
 //! Opening paths, obtaining overwrite consent and checking file identity
 //! belong to the caller. No operation here opens, renames or deletes a path.
 
+mod bridge;
+pub use bridge::{FileIo, Layout};
+
 use std::{
     collections::BTreeMap,
     fs::File,

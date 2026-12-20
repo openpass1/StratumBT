@@ -21,7 +21,10 @@ use super::{
     Clock, SwarmStats, V1,
     disk::{self, Done, Queue},
 };
-use crate::picker::{Picker, WINDOW};
+use crate::{
+    network::{self, Network},
+    picker::{Picker, WINDOW},
+};
 
 const NETWORK_QUEUE: usize = 32;
 const MAX_REQUESTS: usize = 64;
@@ -32,6 +35,7 @@ struct Peer {
     have: Vec<bool>,
     unchoked: bool,
     closed: bool,
+    connected: bool,
 }
 
 pub(super) struct Session<'a> {
@@ -46,6 +50,9 @@ pub(super) struct Session<'a> {
     isolated: BTreeMap<u32, Option<usize>>,
     cursor: usize,
     last_error: Option<io::Error>,
+    network: Network,
+    changed: bool,
+    last_block: Instant,
 }
 
 impl<'a> Session<'a> {
@@ -60,6 +67,85 @@ impl<'a> Session<'a> {
             isolated: BTreeMap::new(),
             cursor: 0,
             last_error: None,
+            network: Network::default(),
+            changed: false,
+            last_block: Instant::now(),
+        }
+    }
+
+    fn attach(&mut self, addr: SocketAddr, meta: &V1<'_>, sender: &mpsc::Sender<(usize, Event)>) {
+        let id = self.peers.len();
+        let (commands, task) = net::spawn(
+            id,
+            addr,
+            meta,
+            sender.clone(),
+            self.network.scope,
+            self.network.pex,
+            self.network.peer_id,
+        );
+        self.peers.push(Peer {
+            commands,
+            task,
+            have: vec![false; self.have.len()],
+            unchoked: false,
+            closed: false,
+            connected: false,
+        });
+    }
+
+    fn discover(
+        &mut self,
+        list: Vec<SocketAddr>,
+        meta: &V1<'_>,
+        sender: &mpsc::Sender<(usize, Event)>,
+    ) {
+        for addr in list.into_iter().take(8) {
+            if self.peers.len() >= super::MAX_PEERS {
+                break;
+            }
+            if self.network.scope.allows(addr)
+                && !self.stats.addresses.iter().any(|old| {
+                    *old == addr
+                        || (self.network.scope == network::Scope::Public && old.ip() == addr.ip())
+                })
+            {
+                self.stats.addresses.push(addr);
+                self.stats.by_peer.push(0);
+                self.attach(addr, meta, sender);
+            }
+        }
+    }
+
+    fn publish(&mut self, periodic: bool) {
+        if !self.changed && !periodic {
+            return;
+        }
+        if self.network.pex {
+            let peers: Vec<_> = self
+                .peers
+                .iter()
+                .zip(&self.stats.addresses)
+                .filter_map(|(p, a)| p.connected.then_some(*a))
+                .collect();
+            for peer in self.peers.iter().filter(|p| p.connected) {
+                let _ = peer.commands.try_send(Command::Peers(peers.clone()));
+            }
+        }
+        self.changed = false;
+        if let Some(monitor) = &self.network.monitor {
+            let report: Vec<_> = self
+                .peers
+                .iter()
+                .enumerate()
+                .map(|(id, p)| network::Peer {
+                    address: self.stats.addresses[id],
+                    connected: p.connected,
+                    seed: p.connected && p.have.iter().all(|&b| b),
+                    received: self.stats.by_peer[id],
+                })
+                .collect();
+            monitor.peers(&report);
         }
     }
 
@@ -71,18 +157,15 @@ impl<'a> Session<'a> {
         mut disk: Queue,
     ) -> io::Result<()> {
         let (sender, mut events) = mpsc::channel(NETWORK_QUEUE);
-        for (id, &addr) in addresses.iter().enumerate() {
-            let (commands, task) = net::spawn(id, addr, meta, sender.clone());
-            self.peers.push(Peer {
-                commands,
-                task,
-                have: vec![false; self.have.len()],
-                unchoked: false,
-                closed: false,
-            });
+        self.network = clock.options.network.clone();
+        self.stats.addresses = addresses.to_vec();
+        for &addr in addresses {
+            self.attach(addr, meta, &sender);
         }
+        let result = self
+            .transfer(clock, &mut disk, &mut events, meta, &sender)
+            .await;
         drop(sender);
-        let result = self.transfer(clock, &mut disk, &mut events).await;
         // Don't release the file owner until every socket task is gone.
         self.picker.stop();
         if result.is_ok() {
@@ -92,6 +175,9 @@ impl<'a> Session<'a> {
             peer.task.abort();
             let _ = peer.task.await;
         }
+        if let Some(monitor) = &self.network.monitor {
+            monitor.peers(&[]);
+        }
         result
     }
 
@@ -100,8 +186,11 @@ impl<'a> Session<'a> {
         clock: &Clock<'_>,
         disk: &mut Queue,
         events: &mut mpsc::Receiver<(usize, Event)>,
+        meta: &V1<'_>,
+        sender: &mpsc::Sender<(usize, Event)>,
     ) -> io::Result<()> {
         let start = Instant::now();
+        let mut published = start;
         let request_ms = clock
             .options
             .request_timeout
@@ -123,10 +212,34 @@ impl<'a> Session<'a> {
                     );
                 }
             }
+            let periodic = published.elapsed() >= Duration::from_millis(500);
+            if periodic {
+                published = Instant::now();
+                if self.peers.len() < super::MAX_PEERS
+                    && let Some(monitor) = &self.network.monitor
+                {
+                    self.discover(monitor.candidates(), meta, sender);
+                }
+            }
+            self.publish(periodic);
             let active = self.peers.iter().any(|p| !p.closed);
             let pending = disk.pending();
             self.stats.peak_disk_jobs = self.stats.peak_disk_jobs.max(pending);
-            if !active && pending == 0 {
+            // Contributor masks use a unique bit per peer until every disk
+            // operation settles. Rotate the whole batch on a prolonged stall
+            // instead of recycling bits while an old reply can still arrive.
+            let stalled = periodic
+                && self.network.scope == network::Scope::Public
+                && self.last_block.elapsed() >= Duration::from_secs(90)
+                && self
+                    .network
+                    .monitor
+                    .as_ref()
+                    .is_some_and(|m| m.can_request());
+            if (!active || stalled) && pending == 0 {
+                if let Some(monitor) = &self.network.monitor {
+                    monitor.exhausted();
+                }
                 return Err(self.last_error.take().unwrap_or_else(|| {
                     io::Error::new(ErrorKind::UnexpectedEof, "no peers left for missing pieces")
                 }));
@@ -149,7 +262,13 @@ impl<'a> Session<'a> {
                         *left -= 1;
                     }
                     if !self.peers[id].closed {
-                        self.receive(id, event, disk)?;
+                        match event{
+                            Event::Connected=>{self.peers[id].connected=true;self.changed=true;}
+                            Event::Peers(list) if self.network.pex=>{
+                                self.discover(list,meta,sender);
+                            }
+                            other=>self.receive(id,other,disk)?,
+                        }
                     }
                 }
                 _ = timer.tick() => {
@@ -171,7 +290,13 @@ impl<'a> Session<'a> {
         for _ in 0..WINDOW {
             let before = budget;
             for _ in 0..n {
-                if budget == 0 {
+                if budget == 0
+                    || self
+                        .network
+                        .monitor
+                        .as_ref()
+                        .is_some_and(|m| !m.can_request())
+                {
                     return;
                 }
                 let id = self.cursor;
@@ -187,6 +312,9 @@ impl<'a> Session<'a> {
                             io::Error::new(ErrorKind::BrokenPipe, "request channel closed"),
                         );
                     } else {
+                        if let Some(m) = &self.network.monitor {
+                            m.requested(block.len);
+                        }
                         budget -= 1;
                     }
                 }
@@ -200,6 +328,8 @@ impl<'a> Session<'a> {
     fn disconnect(&mut self, id: usize, reason: io::Error) {
         let peer = &mut self.peers[id];
         peer.closed = true;
+        self.changed |= peer.connected;
+        peer.connected = false;
         peer.task.abort();
         self.picker.disconnect(id);
         self.last_error = Some(reason);
@@ -229,6 +359,7 @@ impl<'a> Session<'a> {
 
     fn receive(&mut self, id: usize, event: Event, disk: &mut Queue) -> io::Result<()> {
         match event {
+            Event::Connected | Event::Peers(_) => return Ok(()),
             Event::Closed(error) => {
                 self.disconnect(id, error);
                 return Ok(());
@@ -257,6 +388,10 @@ impl<'a> Session<'a> {
                     }
                     self.contributors[b.index as usize] |= 1u32 << id;
                     disk.write(ticket, data)?;
+                    self.last_block = Instant::now();
+                    if let Some(m) = &self.network.monitor {
+                        m.downloaded(b);
+                    }
                 }
                 return Ok(());
             }
@@ -286,6 +421,10 @@ impl<'a> Session<'a> {
                 if !valid {
                     self.stats.hash_failures += 1;
                     if sources.count_ones() == 1 {
+                        if let Some(monitor) = &self.network.monitor {
+                            monitor
+                                .corrupt(self.stats.addresses[sources.trailing_zeros() as usize]);
+                        }
                         self.disconnect(
                             sources.trailing_zeros() as usize,
                             invalid("corrupt piece"),
