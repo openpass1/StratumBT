@@ -1,0 +1,317 @@
+use std::num::NonZeroU32;
+
+use stratum_core::{
+    Direction, Effect, Entry, Error, Input::*, Queue, Report::*, RunId, Settings, Status, Torrent,
+    Transfer,
+};
+
+fn add(key: &str) -> stratum_core::Input {
+    Add(Torrent::new(key, format!("{key}.torrent")))
+}
+
+fn queue(keys: &[&str]) -> Queue {
+    let mut q = Queue::open(":memory:").unwrap();
+    for key in keys {
+        q.apply(0, add(key)).unwrap();
+    }
+    q
+}
+
+fn entry<'a>(q: &'a Queue, key: &str) -> &'a Entry {
+    q.entries().iter().find(|e| e.torrent().key == key).unwrap()
+}
+
+fn run(q: &Queue, key: &str) -> RunId {
+    entry(q, key).run_id().unwrap()
+}
+
+fn limit(n: u32) -> stratum_core::Input {
+    Configure(Settings {
+        max_downloads: NonZeroU32::new(n),
+        ..Settings::default()
+    })
+}
+
+fn started(effects: &[Effect]) -> Vec<&str> {
+    effects
+        .iter()
+        .map(|effect| match effect {
+            Effect::Start {
+                torrent,
+                transfer: Transfer::Download,
+                ..
+            } => torrent.key.as_str(),
+            other => panic!("expected a download, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn stop_waits_for_ack_resume_goes_last_and_seeds_do_not_take_slots() {
+    let mut q = queue(&["a", "b", "c"]);
+    let a = run(&q, "a");
+    assert_eq!(entry(&q, "b").status(), Status::Queued);
+    assert_eq!(
+        q.apply(1, Stop("a".into())).unwrap(),
+        [Effect::Stop { run: a }]
+    );
+    assert!(q.apply(2, Tick).unwrap().is_empty());
+    assert_eq!(entry(&q, "a").status(), Status::Stopping);
+    assert_eq!(started(&q.apply(3, Report(a, Stopped)).unwrap()), ["b"]);
+    assert_eq!(entry(&q, "a").status(), Status::Stopped);
+    assert!(q.apply(4, Resume("a".into())).unwrap().is_empty());
+    let b = run(&q, "b");
+    assert_eq!(
+        started(
+            &q.apply(5, Report(b, Completed { downloaded: 100 }))
+                .unwrap()
+        ),
+        ["c"]
+    );
+    assert_eq!(entry(&q, "b").status(), Status::Seeding);
+    assert_eq!(entry(&q, "a").status(), Status::Queued);
+    assert_eq!(
+        q.apply(6, Stop("b".into())).unwrap(),
+        [Effect::Stop { run: b }]
+    );
+    q.apply(6, Report(b, Stopped)).unwrap();
+    assert!(matches!(
+        q.apply(7, Resume("b".into())).unwrap().as_slice(),
+        [Effect::Start {
+            transfer: Transfer::Seed,
+            ..
+        }]
+    ));
+    assert_eq!(entry(&q, "c").status(), Status::Downloading);
+}
+
+#[test]
+fn five_to_one_drains_all_stops_even_when_reordered() {
+    let mut q = queue(&["a", "b", "c", "d", "e", "f"]);
+    assert_eq!(
+        started(&q.apply(0, limit(5)).unwrap()),
+        ["b", "c", "d", "e"]
+    );
+    assert_eq!(entry(&q, "f").status(), Status::Queued);
+    let ids = ["b", "c", "d", "e"].map(|key| run(&q, key));
+    assert_eq!(
+        q.apply(1, limit(1)).unwrap(),
+        ids.map(|run| Effect::Stop { run })
+    );
+    assert_eq!(entry(&q, "a").status(), Status::Downloading);
+    let a = run(&q, "a");
+    // Make b the new priority while the old runs are still draining.
+    assert_eq!(
+        q.apply(2, Move("b".into(), Direction::Up)).unwrap(),
+        [Effect::Stop { run: a }]
+    );
+    for id in [ids[0], a, ids[3], ids[1]] {
+        assert!(q.apply(3, Report(id, Stopped)).unwrap().is_empty());
+    }
+    assert_eq!(
+        started(&q.apply(4, Report(ids[2], Stopped)).unwrap()),
+        ["b"]
+    );
+    let new_b = run(&q, "b");
+    assert_ne!(ids[0], new_b);
+    for stale in [
+        Stopped,
+        Progress { downloaded: 900 },
+        Completed { downloaded: 900 },
+        Failed("late".into()),
+    ] {
+        assert!(q.apply(5, Report(ids[0], stale)).unwrap().is_empty());
+    }
+    assert_eq!(entry(&q, "b").downloaded(), 0);
+    assert_eq!(entry(&q, "b").run_id(), Some(new_b));
+    assert_eq!(entry(&q, "a").status(), Status::Queued);
+}
+
+#[test]
+fn move_skips_stopped_entries_and_unlimited_starts_every_eligible_job() {
+    let mut q = queue(&["a", "b", "c", "d"]);
+    q.apply(0, Stop("b".into())).unwrap();
+    let a = run(&q, "a");
+    assert_eq!(
+        q.apply(0, Move("a".into(), Direction::Down)).unwrap(),
+        [Effect::Stop { run: a }]
+    );
+    assert_eq!(started(&q.apply(0, Report(a, Stopped)).unwrap()), ["c"]);
+    assert_eq!(started(&q.apply(0, limit(0)).unwrap()), ["a", "d"]);
+    assert_eq!(entry(&q, "b").status(), Status::Stopped);
+    assert!(q.apply(12_000, Tick).unwrap().is_empty());
+}
+
+#[test]
+fn new_data_resets_idle_timer_but_heartbeats_and_regressions_do_not() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    for (time, bytes) in [(119, 87), (180, 87), (200, 82)] {
+        q.apply(time, Report(a, Progress { downloaded: bytes }))
+            .unwrap();
+    }
+    assert_eq!(entry(&q, "a").downloaded(), 87);
+    assert!(q.apply(238, Tick).unwrap().is_empty());
+    assert_eq!(q.apply(239, Tick).unwrap(), [Effect::Stop { run: a }]);
+    assert_eq!(started(&q.apply(240, Report(a, Stopped)).unwrap()), ["b"]);
+    assert_eq!(entry(&q, "a").status(), Status::RetryAt(539));
+    let b = run(&q, "b");
+    assert!(
+        q.apply(538, Report(b, Completed { downloaded: 100 }))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(started(&q.apply(539, Tick).unwrap()), ["a"]);
+    assert_ne!(a, run(&q, "a"));
+    assert_eq!(entry(&q, "a").downloaded(), 87);
+}
+
+#[test]
+fn retry_does_not_displace_a_healthy_transfer_or_jump_the_waiting_queue() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.apply(120, Tick).unwrap();
+    q.apply(121, Report(a, Stopped)).unwrap();
+    let b = run(&q, "b");
+    q.apply(122, add("c")).unwrap();
+    q.apply(419, Report(b, Progress { downloaded: 1 })).unwrap();
+    assert!(q.apply(420, Tick).unwrap().is_empty());
+    assert_eq!(entry(&q, "a").status(), Status::Queued);
+    assert_eq!(
+        started(
+            &q.apply(421, Report(b, Completed { downloaded: 2 }))
+                .unwrap()
+        ),
+        ["c"]
+    );
+    let c = run(&q, "c");
+    assert_eq!(
+        started(
+            &q.apply(422, Report(c, Completed { downloaded: 10 }))
+                .unwrap()
+        ),
+        ["a"]
+    );
+}
+
+#[test]
+fn stalled_jobs_take_turns_without_dropping_the_last_connection() {
+    let mut q = queue(&["a"]);
+    assert!(q.apply(200, Tick).unwrap().is_empty());
+    q.apply(200, add("b")).unwrap();
+    let a = run(&q, "a");
+    q.apply(200, Tick).unwrap();
+    q.apply(200, Report(a, Stopped)).unwrap();
+    let b = run(&q, "b");
+    assert!(q.apply(499, Tick).unwrap().is_empty());
+    assert_eq!(q.apply(500, Tick).unwrap(), [Effect::Stop { run: b }]);
+    assert_eq!(started(&q.apply(500, Report(b, Stopped)).unwrap()), ["a"]);
+}
+
+#[test]
+fn smart_queue_rotates_only_as_many_slots_as_have_replacements() {
+    let mut q = queue(&["a", "b", "c", "d"]);
+    q.apply(0, limit(3)).unwrap();
+    let a = run(&q, "a");
+    assert_eq!(q.apply(120, Tick).unwrap(), [Effect::Stop { run: a }]);
+    assert!(q.apply(130, Tick).unwrap().is_empty());
+    assert_eq!(started(&q.apply(131, Report(a, Stopped)).unwrap()), ["d"]);
+    assert!(q.apply(132, Tick).unwrap().is_empty());
+}
+
+#[test]
+fn strict_queue_and_custom_intervals() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    let mut cfg = Settings {
+        smart_queue: false,
+        idle_secs: NonZeroU32::new(10).unwrap(),
+        retry_secs: NonZeroU32::new(20).unwrap(),
+        ..Settings::default()
+    };
+    q.apply(1, Configure(cfg.clone())).unwrap();
+    assert!(q.apply(1000, Tick).unwrap().is_empty());
+    cfg.smart_queue = true;
+    q.apply(1000, Configure(cfg.clone())).unwrap();
+    assert_eq!(q.apply(1000, Tick).unwrap(), [Effect::Stop { run: a }]);
+    q.apply(1001, Report(a, Stopped)).unwrap();
+    assert_eq!(entry(&q, "a").status(), Status::RetryAt(1020));
+    cfg.smart_queue = false;
+    q.apply(1002, Configure(cfg)).unwrap();
+    assert_eq!(entry(&q, "a").status(), Status::Queued);
+    assert_eq!(entry(&q, "b").status(), Status::Downloading);
+}
+
+#[test]
+fn explicit_stop_during_cooldown_suppresses_retry() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.apply(120, Tick).unwrap();
+    q.apply(121, Report(a, Stopped)).unwrap();
+    q.apply(125, Stop("a".into())).unwrap();
+    assert!(q.apply(800, Tick).unwrap().is_empty());
+    assert_eq!(entry(&q, "a").status(), Status::Stopped);
+}
+
+#[test]
+fn stop_racing_with_completion_does_not_restart_the_stopped_torrent() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.apply(2, Stop("a".into())).unwrap();
+    assert!(
+        q.apply(2, Report(a, Completed { downloaded: 50 }))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(started(&q.apply(3, Report(a, Stopped)).unwrap()), ["b"]);
+    assert!(entry(&q, "a").complete());
+    assert_eq!(entry(&q, "a").status(), Status::Stopped);
+}
+
+#[test]
+fn no_auto_start_or_auto_seed_and_failed_workers_release_their_slot() {
+    let mut q = queue(&[]);
+    let cfg = Settings {
+        auto_start: false,
+        seed_after_completion: false,
+        ..Settings::default()
+    };
+    q.apply(0, Configure(cfg)).unwrap();
+    for key in ["a", "b"] {
+        assert!(q.apply(0, add(key)).unwrap().is_empty());
+        q.apply(0, Resume(key.into())).unwrap();
+    }
+    let a = run(&q, "a");
+    assert_eq!(
+        started(&q.apply(1, Report(a, Failed("disk".into()))).unwrap()),
+        ["b"]
+    );
+    assert_eq!(entry(&q, "a").status(), Status::Failed("disk"));
+    let b = run(&q, "b");
+    assert_eq!(
+        q.apply(2, Report(b, Completed { downloaded: 100 }))
+            .unwrap(),
+        [Effect::Stop { run: b }]
+    );
+    q.apply(2, Report(b, Stopped)).unwrap();
+    assert_eq!(entry(&q, "b").status(), Status::Stopped);
+    assert!(q.apply(1000, Tick).unwrap().is_empty());
+    assert_eq!(started(&q.apply(1000, Resume("a".into())).unwrap()), ["a"]);
+}
+
+#[test]
+fn invalid_inputs_have_no_effect() {
+    let mut q = queue(&["a"]);
+    assert!(matches!(q.apply(1, add("a")), Err(Error::Duplicate)));
+    assert!(matches!(q.apply(1, add(" ")), Err(Error::Invalid(_))));
+    assert!(matches!(q.apply(1, Stop("z".into())), Err(Error::NotFound)));
+    assert!(matches!(q.apply(1, Forget("a".into())), Err(Error::Busy)));
+    let cfg = Settings {
+        default_directory: Some(String::new()),
+        ..Settings::default()
+    };
+    assert!(matches!(q.apply(1, Configure(cfg)), Err(Error::Invalid(_))));
+    assert_eq!(q.settings(), &Settings::default());
+    assert_eq!(q.entries().len(), 1);
+    assert_eq!(entry(&q, "a").status(), Status::Downloading);
+}

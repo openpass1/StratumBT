@@ -1,0 +1,18 @@
+[package]
+name = "stratum-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "StratumBiT queue, preferences and local session state"
+
+[lints]
+workspace = true
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
