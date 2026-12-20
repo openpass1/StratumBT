@@ -2,6 +2,7 @@
 mod progress_gap;
 mod slow;
 mod switching;
+mod tracker_trial;
 use std::{
     fs,
     net::Ipv4Addr,
@@ -59,14 +60,7 @@ async fn add_files(
         PIECES * 20,
     )
     .into_bytes();
-    let mut data = vec![id as u8 + 1; SIZE];
-    for (index, piece) in data.chunks_mut(BLOCK).enumerate() {
-        piece[0] = index as u8;
-        let mut digest = Sha1::new();
-        digest.update(piece);
-        raw.extend_from_slice(&digest.finish());
-    }
-    raw.extend_from_slice(b"ee");
+    let data = payload(&mut raw, id as u8 + 1);
     let hash = TorrentFile::parse(&raw)?.hash;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let preview = metainfo::preview(raw, vec![listener.local_addr()?], None)?;
@@ -78,6 +72,18 @@ async fn add_files(
         data,
         listener,
     })
+}
+
+fn payload(raw: &mut Vec<u8>, pattern: u8) -> Vec<u8> {
+    let mut data = vec![pattern; SIZE];
+    for (index, piece) in data.chunks_mut(BLOCK).enumerate() {
+        piece[0] = index as u8;
+        let mut digest = Sha1::new();
+        digest.update(piece);
+        raw.extend_from_slice(&digest.finish());
+    }
+    raw.extend_from_slice(b"ee");
+    data
 }
 
 struct Served {
@@ -165,6 +171,21 @@ async fn serve(job: Job, ready: Arc<Barrier>) -> Result<Served> {
         requests,
         _socket: peer,
     })
+}
+
+fn check_rate(kib: u32, grants: &[(Instant, u32)], minimum: usize) -> Result<()> {
+    ensure!(grants.len() >= minimum, "too few grants at {kib} KiB/s");
+    let gap = Duration::from_secs_f64(BLOCK as f64 / (f64::from(kib) * 1024.0));
+    assert!(grants.iter().all(|&(_, bytes)| bytes == BLOCK as u32));
+    for pair in grants.windows(2) {
+        ensure!(pair[1].0 >= pair[0].0 + gap, "early grant at {kib} KiB/s");
+    }
+    println!(
+        "Shardis {kib} KiB/s, {} grants in {:?}",
+        grants.len(),
+        grants.last().unwrap().0 - grants[0].0
+    );
+    Ok(())
 }
 
 fn summary(times: &[Instant]) -> String {

@@ -66,21 +66,6 @@ async fn pump(
     }
 }
 
-fn check_rate(kib: u32, grants: &[(Instant, u32)], minimum: usize) -> Result<()> {
-    ensure!(grants.len() >= minimum, "too few grants at {kib} KiB/s");
-    let gap = Duration::from_secs_f64(BLOCK as f64 / (f64::from(kib) * 1024.0));
-    assert!(grants.iter().all(|&(_, bytes)| bytes == BLOCK as u32));
-    for pair in grants.windows(2) {
-        ensure!(pair[1].0 >= pair[0].0 + gap, "early grant at {kib} KiB/s");
-    }
-    println!(
-        "Shardis {kib} KiB/s, {} grants in {:?}",
-        grants.len(),
-        grants.last().unwrap().0 - grants[0].0
-    );
-    Ok(())
-}
-
 async fn slow_queue(engine: &mut Engine, folder: &Path) -> Result<()> {
     let mut settings = engine.queue.settings().clone();
     settings.max_downloads = NonZeroU32::new(SLOTS as u32);
