@@ -1,0 +1,31 @@
+import { Label, Colors, Panel } from "controls.slint";
+
+export component Wordmark inherits HorizontalLayout {
+    in property <int> brand;
+    in property <length> size: 33px;
+    out property <image> mark: brand == 1 ? @image-url("icons/sparsis.svg") : brand == 2 ? @image-url("icons/shardis.svg") : @image-url("icons/stratum.svg");
+    out property <string> product: brand == 1 ? "Sparsis" : brand == 2 ? "Shardis" : "StratumBiT";
+    cross-axis-alignment: center;
+    alignment: start;
+    Image { source: root.mark; width: root.size; height: root.size; }
+    Rectangle { width: 9px; }
+    Label {
+        text: root.brand == 0 ? "Stratum" : root.product;
+        letter-spacing: -0.5px;
+        font-size: root.brand == 0 ? 21px : 23px;
+        font-weight: 700;
+    }
+    if root.brand == 0: Label { text: "BiT"; font-size: 21px; font-weight: 700; color: Colors.ink; }
+}
+
+export component BrandPicker inherits HorizontalLayout {
+    in property <int> brand;
+    callback select(int);
+    spacing: 9px; height: 74px;
+    for i in 3: Panel {
+        border-color: root.brand == i ? Colors.ink : Colors.line;
+        background: root.brand == i ? Colors.selected : mouse.has-hover ? Colors.hover : Colors.paper;
+        Wordmark { alignment: center; brand: i; size: 30px; }
+        mouse := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); } }
+    }
+}

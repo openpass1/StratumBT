@@ -4,9 +4,9 @@ import { Colors, Glyph, Label, Hint, Action, Meter, Rule, Panel } from "controls
 export struct Row {
     key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
     state: int, status: string, down: string, up: string, eta: string, path: string, note: string,
-    peers: string, resume: bool, stop: bool, forget: bool, raise: bool, lower: bool,
+    seeds: string, peers: string, magnet: string, file-count: int, resume: bool, stop: bool, raise: bool, lower: bool,
 }
-export struct Line { name: string, value: string }
+export struct Line { name: string, value: string, file: bool, selected: bool, path: string }
 export struct Filter { name: string, count: int, glyph: image }
 export struct Sample { down: float, up: float }
 
@@ -79,23 +79,27 @@ component Columns inherits Rectangle {
     in property <Row> item;
     in property <int> index;
     in property <bool> selected;
+    in property <[bool]> columns;
     callback select;
+    callback context(length,length);
     height: header ? 36px : 44px;
     background: header ? Colors.bg : selected ? Colors.selected : area.has-hover ? Colors.hover : transparent;
     border-radius: 6px;
     property <color> tone: item.state == 3 ? Colors.green : item.state == 5 ? Colors.red : item.state == 1 ? Colors.ink : Colors.muted;
     if root.selected: Rectangle { x: 0; width: 3px; height: 29px; border-radius: 2px; background: Colors.ink; }
     HorizontalLayout { x: 0; y: 0; width: root.width; height: root.height;
-        padding-left: 13px; padding-right: 12px; spacing: 12px;
+        padding-left: 10px; padding-right: 10px; spacing: root.width < 810px ? 7px : 10px;
         HorizontalLayout {
             spacing: 8px; horizontal-stretch: 1;
-            if !root.header: Hint { text: root.index + 1; width: 18px; }
+            if !root.header && root.width >= 720px: Hint { text: root.index + 1; width: 18px; }
+            if root.header: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/columns.svg"); width: 15px; height: 15px; }
             if !root.header: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/torrent.svg"); colorize: root.tone; width: 16px; height: 16px; }
             Label { horizontal-stretch: 1; text: root.header ? "Название" : root.item.name; color: root.header ? Colors.muted : Colors.text; font-size: root.header ? 12px : 13px; font-weight: root.selected ? 600 : 400; }
         }
-        Hint { width: 66px; text: root.header ? "Размер" : root.item.size; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: right; }
-        Rectangle {
-            width: clamp(root.width * 0.16, 106px, 210px);
+        if root.columns[0] && root.width >= 640px: Hint { width: 60px; text: root.header ? "Размер" : root.item.size; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: right; }
+        if root.columns[8]: Hint { width: 63px; text: root.header ? "Скачано" : root.item.downloaded; horizontal-alignment: right; }
+        if root.columns[1]: Rectangle {
+            width: clamp(root.width * 0.145, 90px, 206px);
             if root.header: Hint { text: "Прогресс"; }
             if !root.header: HorizontalLayout {
                 spacing: 4px;
@@ -103,8 +107,8 @@ component Columns inherits Rectangle {
                 Hint { width: 37px; text: root.item.percent; horizontal-alignment: right; color: Colors.text; }
             }
         }
-        Rectangle {
-            width: 106px;
+        if root.columns[2]: Rectangle {
+            width: 103px;
             if root.header: Hint { text: "Состояние"; }
             if !root.header: Rectangle {
                 height: 25px; width: min(parent.width, status-label.preferred-width + 16px); x: 0px;
@@ -112,34 +116,52 @@ component Columns inherits Rectangle {
                 status-label := Hint { text: root.item.status; font-weight: 500; color: root.tone; horizontal-alignment: center; }
             }
         }
-        Hint { width: 79px; text: root.header ? "Приём" : root.item.down; color: root.header || root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: right; }
-        if root.width >= 720px: Hint { width: 79px; text: root.header ? "Отдача" : root.item.up; color: root.header || root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
-        if root.width >= 848px: Hint { width: 76px; text: root.header ? "Осталось" : root.item.eta; horizontal-alignment: right; }
+        if root.columns[6]: Hint { width: 36px; text: root.header ? "Сиды" : root.item.seeds; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
+        if root.columns[7]: Hint { width: 36px; text: root.header ? "Пиры" : root.item.peers; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
+        if root.columns[3]: Hint { width: 76px; text: root.header ? "Приём" : root.item.down; color: root.header || root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: right; }
+        if root.columns[4] && root.width >= (root.columns[8] ? 792px : 710px): Hint { width: 76px; text: root.header ? "Отдача" : root.item.up; color: root.header || root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
+        if root.columns[5] && root.width >= (root.columns[8] ? 924px : 846px): Hint { width: 76px; text: root.header ? "Осталось" : root.item.eta; horizontal-alignment: right; }
     }
-    area := TouchArea { enabled: !root.header; clicked => { root.select(); } }
+    area := TouchArea {
+        mouse-cursor: root.header ? pointer : default;
+        clicked => { if root.header { root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y); } else { root.select(); } }
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
 }
 
 export component Transfers inherits Panel {
+    in property <image> mark;
     in property <[Row]> rows;
     in property <Row> current;
     in property <bool> empty;
-    callback select(string);
+    in property <[bool]> columns;
+    callback select(Row);
+    callback context(Row,length,length);
+    callback header-menu(length,length);
     callback add;
     VerticalLayout {
         padding: 6px;
-        Columns { header: true; }
+        Columns { header: true; columns: root.columns;
+            context(x,y) => { root.header-menu(x,y); }
+        }
         ListView {
             vertical-stretch: 1;
             for row[i] in root.rows: Columns {
                 item: row; index: i; selected: row.key == root.current.key;
-                select => { root.select(row.key); }
+                columns: root.columns;
+                select => { root.select(row); }
+                context(x,y) => { root.context(row,x,y); }
             }
         }
     }
     if rows.length == 0: VerticalLayout {
         alignment: center; spacing: 10px; padding-top: 35px;
         HorizontalLayout { alignment: center;
-            Image { source: @image-url("icons/stratum.svg"); width: 42px; height: 42px; }
+            Image { source: root.mark; width: 42px; height: 42px; }
         }
         Label { text: root.empty ? "Добавьте первую загрузку" : "Здесь пока пусто"; font-size: 18px; font-weight: 600; horizontal-alignment: center; }
         if root.empty: Hint { text: "Перетащите файл .torrent или вставьте magnet-ссылку"; horizontal-alignment: center; }
@@ -168,7 +190,7 @@ export component Inspector inherits Panel {
             Meter { progress: root.item.progress; live: root.item.state == 1; tone: root.item.state == 3 ? Colors.green : Colors.ink; }
             Hint { text: root.item.downloaded + " из " + root.item.size; }
             Rule {}
-            for entry in [{name:"Приём", value:root.item.down},{name:"Отдача",value:root.item.up},{name:"Осталось",value:root.item.eta},{name:"Пиры", value:root.item.peers}]: HorizontalLayout {
+            for entry in [{name:"Приём", value:root.item.down},{name:"Отдача",value:root.item.up},{name:"Осталось",value:root.item.eta},{name:"Сиды", value:root.item.seeds},{name:"Пиры", value:root.item.peers}]: HorizontalLayout {
                 Hint { text: entry.name; }
                 Label { text: entry.value; horizontal-alignment: right; font-weight: 600; }
             }
@@ -189,6 +211,7 @@ export component Details inherits Panel {
     in property <int> tab;
     in property <string> summary;
     callback change-tab(int);
+    callback file-menu(Line,length,length);
     VerticalLayout {
         padding-left: 14px; padding-right: 14px; padding-bottom: 10px; spacing: 5px;
         HorizontalLayout {
@@ -231,15 +254,27 @@ export component Details inherits Panel {
                     Hint { text: name; }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Hint { text: "Пиры   " + root.item.peers; }
+                Hint { text: "Сиды   " + root.item.seeds + "     Пиры   " + root.item.peers; }
             }
             Label { text: root.item.note; wrap: word-wrap; font-size: 12px; color: root.item.state == 5 ? Colors.red : Colors.muted; vertical-stretch: 1; }
         }
         if root.tab != 0 && (root.item.key != "" || root.tab == 4): ListView {
             vertical-stretch: 1;
             for line in root.lines: Rectangle {
-                height: 29px;
+                height: 31px;
+                border-radius: 6px;
+                background: mouse.has-hover && line.file ? Colors.hover : transparent;
+                mouse := TouchArea {
+                    enabled: line.file;
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                            root.file-menu(line,self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
                 HorizontalLayout {
+                    padding-left: 5px;
+                    if line.file: Glyph { source: @image-url("icons/file.svg"); cross-axis-self-alignment: center; width: 15px; height: 15px; }
                     spacing: 12px;
                     Label { text: line.name; horizontal-stretch: 1; }
                     Hint { text: line.value; horizontal-alignment: right; }

@@ -1,3 +1,5 @@
+import { Context } from "menus.slint";
+import { Wordmark, BrandPicker } from "identity.slint";
 import { AboutSlint, ListView, LineEdit, CheckBox, ComboBox, SpinBox, Switch, Palette } from "std-widgets.slint";
 import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter } from "controls.slint";
 import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
@@ -7,19 +9,50 @@ export struct Choice { name: string, size: string, checked: bool, id: int }
 export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
     upload: int, folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
-    card: bool, preview: bool, automatic: bool,
+    card: bool, preview: bool, automatic: bool, brand: int,
 }
 
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
 export component App inherits Window {
-    title: "StratumBiT"; icon: @image-url("icons/stratum.svg");
+    title: logo.product; icon: logo.mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
     default-font-family: "Segoe UI"; default-font-size: 13px;
     background: Colors.bg;
     in property <[Row]> rows;
-    in property <Row> current;
+    in-out property <Row> current;
+    in property <[bool]> columns;
+    in-out property <int> menu;
+    in-out property <Row> menu-row;
+    private property <Line> menu-file;
+    private property <length> anchor-x;
+    private property <length> anchor-y;
+    in-out property <Row> remove-row;
+    in-out property <bool> with-files;
+    in-out property <bool> pending-action;
+    in property <string> conflict-root;
+    in property <[string]> conflicts;
+    callback row-action(string,Row,Line);
+    callback column(int);
+    callback brand(int);
+    callback rebrand(image,string);
+
+    function show-menu(kind:int, at-x:length, at-y:length) {
+        anchor-x = at-x; anchor-y = at-y; menu = kind;
+    }
+    function mark-row(row: Row) {
+        current = row;
+        select(row.key);
+    }
+    public function request-remove(row: Row, purge: bool) {
+        if row.key != "" && modal == 0 && !pending-action {
+            menu = 0;
+            remove-row = row;
+            with-files = purge;
+            modal = 6;
+        }
+    }
     in property <[int]> counts;
     in property <[float]> pieces;
     in property <[Line]> lines;
@@ -64,11 +97,14 @@ export component App inherits Window {
         Colors.accent = prefs.accent;
         Colors.motion = prefs.motion;
     }
-    changed prefs => { style(); }
+    changed prefs => { style(); rebrand(logo.mark,logo.product); }
     init => { style(); }
     public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
     public function cancel() {
-        if !updating {
+        if !updating && !pending-action {
+            if modal == 8 {
+                action("decline"); modal = 3; return;
+            }
             if modal == 2 || modal == 3 { action("cancel"); }
             modal = (modal == 5 || modal == 7) && return-to-settings ? 4 : 0;
             return-to-settings = false;
@@ -81,13 +117,7 @@ export component App inherits Window {
         padding: 11px; spacing: 9px;
         HorizontalLayout {
             height: 70px; spacing: 10px;
-            HorizontalLayout {
-                width: 177px; cross-axis-alignment: center; padding-left: 9px; alignment: start;
-                Image { source: @image-url("icons/stratum.svg"); width: 32px; height: 32px; }
-                Rectangle { width: 8px; }
-                Label { text: "Stratum"; font-size: 21px; font-weight: 700; }
-                Label { text: "BiT"; font-size: 21px; font-weight: 700; color: Colors.ink; }
-            }
+            logo := Wordmark { width: 177px; padding-left: 8px; brand: root.prefs.brand; }
             Panel {
                 horizontal-stretch: 1;
                 HorizontalLayout {
@@ -98,7 +128,7 @@ export component App inherits Window {
                     VRule { cross-axis-self-alignment: center; height: 35px; }
                     Tool { width: 59px; label: "Выше"; glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
                     Tool { width: 59px; label: "Ниже"; glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
-                    Tool { width: 69px; label: "Убрать"; glyph: @image-url("icons/bin.svg"); enabled: root.current.forget; clicked => { root.modal = 6; } }
+                    Tool { width: 69px; label: "Удалить"; glyph: @image-url("icons/bin.svg"); enabled: root.current.key != ""; clicked => { root.request-remove(root.current,false); } }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
                         width: 95px; spacing: 3px; alignment: center;
@@ -127,12 +157,25 @@ export component App inherits Window {
                 horizontal-stretch: 1;
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    Transfers { vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; select(key) => { root.select(key); } add => { root.modal = 1; } }
+                    Transfers { mark: logo.mark; vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; columns: root.columns;
+                        select(row) => { root.mark-row(row); }
+                        context(row,x,y) => {
+                            root.mark-row(row);
+                            root.menu-row = row;
+                            root.show-menu(1,x,y);
+                        }
+                        header-menu(x,y) => { root.show-menu(3,x,y); }
+                        add => { root.modal = 1; }
+                    }
                     TouchArea {
                         height: 10px; mouse-cursor: row-resize;
                         moved => { if self.pressed { root.details-height = clamp(root.details-height + self.pressed-y - self.mouse-y, 155px, root.height - 300px); } }
                     }
-                    Details { height: min(root.details-height,root.height - 300px); item: root.current; pieces: root.pieces; lines: root.lines; tab: root.tab; summary: root.summary; change-tab(i) => { root.set-tab(i); } }
+                    Details { height: min(root.details-height,root.height - 300px); item: root.current; pieces: root.pieces; lines: root.lines; tab: root.tab; summary: root.summary; change-tab(i) => { root.set-tab(i); }
+                        file-menu(file,x,y) => {
+                            root.menu-file = file; root.menu-row = root.current; root.show-menu(2,x,y);
+                        }
+                    }
                 }
                 if root.prefs.card && root.wide: TouchArea {
                     width: 10px; mouse-cursor: col-resize;
@@ -148,22 +191,37 @@ export component App inherits Window {
         accessible-role: button; accessible-label: "О программе";
         mouse-cursor: pointer; clicked => { root.modal = 7; }
     }
+    if root.menu != 0 && root.modal == 0: Rectangle {
+        TouchArea {
+            pointer-event(e) => { if e.kind == PointerEventKind.down { root.menu = 0; } }
+        }
+        Context {
+            x: clamp(root.anchor-x, 6px, root.width - self.width - 6px);
+            y: clamp(root.anchor-y, 6px, root.height - self.height - 6px);
+            kind: root.menu; item: root.menu-row; file: root.menu-file; columns: root.columns;
+            column(i) => { root.column(i); if i == -1 { root.menu = 0; } }
+            choose(name) => {
+                if name == "remove" || name == "purge" { root.request-remove(root.menu-row,name == "purge"); }
+                else { root.row-action(name, root.menu-row, root.menu-file); root.menu = 0; }
+            }
+        }
+    }
     if root.modal != 0: Rectangle {
         background: #0c193c70;
         TouchArea { clicked => { root.cancel(); } }
         Panel {
             width: 596px;
-            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 5 ? 405px : 265px;
+            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 5 || root.modal == 7 || root.modal == 8 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
                 padding: 23px; spacing: 15px;
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? "Убрать из списка?" : "Добавить торрент";
+                        text: root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
-                    Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating; clicked => { root.cancel(); } }
+                    Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating && !root.pending-action; clicked => { root.cancel(); } }
                 }
                 if root.modal == 1: VerticalLayout {
                     spacing: 12px;
@@ -212,8 +270,8 @@ export component App inherits Window {
                     }
                     Rule {}
                     HorizontalLayout { height: 37px;
-                        Hint { text: "Существующие файлы останутся без изменений"; horizontal-stretch: 1; }
-                        Action { primary: true; label: "Добавить"; glyph: @image-url("icons/plus.svg"); width: 126px; clicked => { root.action("confirm"); } }
+                        Hint { text: "Перед перезаписью клиент запросит подтверждение"; horizontal-stretch: 1; }
+                        Action { primary: true; label: "Добавить"; glyph: @image-url("icons/plus.svg"); width: 126px; enabled: !root.pending-action; clicked => { root.action("confirm"); } }
                     }
                 }
                 if root.modal == 4: VerticalLayout {
@@ -276,7 +334,7 @@ export component App inherits Window {
                         Switch { text: "Плавные переходы и живой индикатор загрузки"; checked: root.draft.motion; toggled => { root.draft.motion = self.checked; } }
                         Switch { text: "Показывать карту частей"; checked: root.draft.map; toggled => { root.draft.map = self.checked; } }
                         Switch { text: "Сворачивать в трей при закрытии окна"; checked: root.draft.tray; toggled => { root.draft.tray = self.checked; } }
-                        Action { label: "О программе"; has-icon: false; selected: true; width: 140px; clicked => { root.return-to-settings = true; root.modal = 7; } }
+                        Action { label: "Логотип и название…"; has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
                     }
                     Rectangle { vertical-stretch: 1; }
                     Rule {}
@@ -290,7 +348,7 @@ export component App inherits Window {
                 if root.modal == 5: VerticalLayout {
                     spacing: 13px;
                     HorizontalLayout { height: 37px;
-                        Label { text: "StratumBiT " + root.version; font-weight: 600; horizontal-stretch: 1; }
+                        Label { text: logo.product + " " + root.version; font-weight: 600; horizontal-stretch: 1; }
                         for channel[i] in ["Stable", "Pre-release"]: Action {
                             width: 111px; label: channel; has-icon: false;
                             selected: root.prefs.preview == (i == 1); enabled: !root.updating;
@@ -310,22 +368,51 @@ export component App inherits Window {
                 }
                 if root.modal == 7: VerticalLayout {
                     spacing: 9px;
-                    Label { text: "StratumBiT  " + root.version; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
+                    Label { text: logo.product + "  " + root.version; font-size: 16px; font-weight: 600; horizontal-alignment: center; }
                     Hint { text: "Windows x64   ·   librqbit 9.1   ·   Apache License 2.0"; horizontal-alignment: center; }
+                    Rule {}
+                    Hint { text: "Варианты оформления   ·   Выбор сохранится сразу"; }
+                    BrandPicker { brand: root.prefs.brand; select(i) => { root.brand(i); } }
                     AboutSlint { height: 110px; }
                 }
+                if root.modal == 8: VerticalLayout {
+                    spacing: 10px;
+                    Label { text: root.conflict-root; font-weight: 600; wrap: char-wrap; max-height: 48px; }
+                    Hint { text: "Совпадений   " + root.conflicts.length; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for filename in root.conflicts: Label { text: filename; height: 25px; }
+                    }
+                    Rule {}
+                    Label { text: "Клиент проверит данные и сможет перезаписать несовпадающие части. При отказе файлы останутся без изменений."; wrap: word-wrap; }
+                    HorizontalLayout {
+                        height: 38px; alignment: end; spacing: 10px;
+                        Action { label: "Не перезаписывать"; width: 175px; has-icon: false; selected: true; enabled: !root.pending-action; clicked => { root.cancel(); } }
+                        Action { label: "Перезаписать"; width: 148px; primary: true; has-icon: false; enabled: !root.pending-action; clicked => { root.action("overwrite"); } }
+                    }
+                }
                 if root.modal == 6: VerticalLayout {
-                    spacing: 12px;
-                    Label { text: root.current.name; font-weight: 600; }
-                    Hint { text: "Файлы на диске сохранятся."; }
-                    HorizontalLayout { height: 37px; alignment: end; spacing: 8px;
-                        Action { label: "Отмена"; has-icon: false; clicked => { root.cancel(); } }
-                        Action { label: "Убрать"; primary: true; has-icon: false; clicked => { root.action("forget"); } }
+                    spacing: 10px;
+                    Label { text: root.remove-row.name; font-size: 15px; font-weight: 600; wrap: word-wrap; max-height: 42px; }
+                    Hint { text: root.remove-row.path; wrap: char-wrap; max-height: 42px; }
+                    Label {
+                        text: root.with-files ? "Будут безвозвратно удалены данные этой раздачи, включая незавершённые загрузки. Выбрано файлов — " + root.remove-row.file-count + "." : "Клиент остановит раздачу и уберёт её из списка. Все файлы останутся на диске.";
+                        wrap: word-wrap; color: root.with-files ? Colors.red : Colors.text; vertical-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        height: 37px; alignment: end; spacing: 8px;
+                        Action { label: "Отмена"; has-icon: false; enabled: !root.pending-action; clicked => { root.cancel(); } }
+                        Action {
+                            label: root.with-files ? "Удалить с файлами" : "Удалить из списка";
+                            width: 177px; primary: true; has-icon: false; enabled: !root.pending-action;
+                            destructive: root.with-files; clicked => { root.action("remove"); }
+                        }
                     }
                 }
             }
         }
     }
+    if root.pending-action: TouchArea { mouse-cursor: wait; }
     if root.error-message != "": Panel {
         y: root.height - 89px; width: 670px; height: 72px; border-color: Colors.red;
         HorizontalLayout {

@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{Read, Write},
+    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -35,14 +35,14 @@ pub struct Meta {
     pub name: String,
     pub files: Vec<File>,
     pub trackers: Vec<String>,
-    multi: bool,
+    pub(crate) multi: bool,
 }
 
 pub struct Preview {
     pub meta: Arc<Meta>,
     pub selected: Vec<u32>,
     pub peers: Vec<SocketAddr>,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -202,89 +202,11 @@ impl Meta {
             .sum()
     }
 
-    // The library opens all real files, including unselected neighbours
-    // of boundary pieces. Check every component before allowing resume.
-    pub fn check_paths(&self, root: &Path, fresh: bool) -> Result<()> {
-        ensure!(root.is_absolute(), "Укажите полный путь к папке");
-        for file in &self.files {
-            let mut path = root.to_path_buf();
-            for component in std::iter::once("").chain(file.name.split('/')) {
-                if !component.is_empty() {
-                    path.push(component);
-                }
-                let attr = match path.symlink_metadata() {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => return Err(e.into()),
-                };
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    ensure!(
-                        attr.file_attributes() & 0x400 == 0,
-                        "Путь содержит точку повторного анализа"
-                    );
-                }
-                ensure!(!attr.is_symlink(), "Путь содержит ссылку");
-                if attr.is_file() {
-                    ensure!(!fresh, "Файл уже существует. Выберите другую папку");
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Preview {
-    /// Reserve new names without truncating existing files. The cache and
-    /// queue refer only to our own copy, even if the original disappears.
-    pub fn prepare(&self, cache: &Path, parent: &Path, mut files: Vec<u32>) -> Result<Torrent> {
-        files.sort_unstable();
-        files.dedup();
-        ensure!(
-            !files.is_empty()
-                && self.meta.selected_size(&files) > 0
-                && files.iter().all(|id| self
-                    .meta
-                    .files
-                    .binary_search_by_key(id, |f| f.id)
-                    .is_ok()),
-            "Выберите файлы для загрузки"
-        );
-        ensure!(
-            parent.is_absolute() && parent.is_dir(),
-            "Выберите существующую папку"
-        );
-        let root = if self.meta.multi {
-            parent.join(&self.meta.name)
-        } else {
-            parent.to_owned()
-        };
-        self.meta.check_paths(&root, true)?;
-        fs::create_dir_all(cache)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(cache)?;
-        tmp.write_all(&self.bytes)?;
-        tmp.as_file().sync_all()?;
-        let path = cache.join(format!("{}.torrent", self.meta.key));
-        tmp.persist(&path)?;
-        if self.meta.multi {
-            fs::create_dir(&root).context("Папка раздачи уже существует или недоступна")?;
-        }
-        for f in &self.meta.files {
-            let file = root.join(&f.name);
-            fs::create_dir_all(file.parent().context("Неверный путь")?)?;
-            fs::File::create_new(file).context("Имя файла уже занято или недоступно")?;
-        }
-        Ok(Torrent {
-            key: self.meta.key.clone(),
-            source: path.to_string_lossy().into_owned(),
-            directory: Some(root.to_string_lossy().into_owned()),
-            files: if files.len() == self.meta.files.len() {
-                vec![]
-            } else {
-                files
-            },
-        })
+    pub fn magnet(&self) -> String {
+        let mut uri = reqwest::Url::parse(&format!("magnet:?xt=urn:btih:{}", self.key))
+            .expect("validated v1 hash");
+        uri.query_pairs_mut().append_pair("dn", &self.name);
+        uri.to_string()
     }
 }
 

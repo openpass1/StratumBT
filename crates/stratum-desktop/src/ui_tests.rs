@@ -21,9 +21,16 @@ fn capture(app: &App, name: &str) -> Result<()> {
 }
 
 fn click(app: &App, x: f32, y: f32) {
-    use slint::platform::{PointerEventButton, WindowEvent};
+    pointer(app, x, y, slint::platform::PointerEventButton::Left);
+}
+
+fn right(app: &App, x: f32, y: f32) {
+    pointer(app, x, y, slint::platform::PointerEventButton::Right);
+}
+
+fn pointer(app: &App, x: f32, y: f32, button: slint::platform::PointerEventButton) {
+    use slint::platform::WindowEvent;
     let position = slint::LogicalPosition::new(x, y);
-    let button = PointerEventButton::Left;
     for event in [
         WindowEvent::PointerMoved { position },
         WindowEvent::PointerPressed { position, button },
@@ -98,7 +105,10 @@ fn desktop_views() -> Result<()> {
             downloaded: "4,0 ГБ".into(),
             path: prefs.folder.clone(),
             note: "Папка загрузки   ·   C:\\Downloads".into(),
-            peers: "32".into(),
+            seeds: ["12", "—", "—", "—", "—", "0", "0", "—"][i].into(),
+            peers: ["32", "—", "—", "—", "—", "9", "5", "—"][i].into(),
+            file_count: 2,
+            magnet: "magnet:?xt=urn:btih:example".into(),
             stop: true,
             lower: true,
             ..Default::default()
@@ -136,6 +146,56 @@ fn desktop_views() -> Result<()> {
     app.set_up("5,2 МБ/с".into());
     app.set_summary("Активных загрузок   1 из 1".into());
     capture(&app, "light")?;
+    let first = app.get_current();
+    prefs.brand = 1;
+    app.set_prefs(prefs.clone());
+    capture(&app, "sparsis")?;
+    click(&app, 65., 41.);
+    assert_eq!(app.get_modal(), 7);
+    capture(&app, "brands")?;
+    app.invoke_cancel();
+    prefs.brand = 2;
+    app.set_prefs(prefs.clone());
+    capture(&app, "shardis")?;
+    right(&app, 353., 198.);
+    assert_eq!(app.get_menu(), 1);
+    assert_eq!(app.get_current().key.as_str(), "1");
+    assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
+    capture(&app, "menu")?;
+    // A worker refresh during confirmation must not retarget deletion.
+    assert!(delete_shortcut(&app, ModifiersState::SHIFT));
+    assert!(app.get_with_files());
+    assert_eq!(app.get_modal(), 6);
+    app.set_current(first.clone());
+    capture(&app, "remove")?;
+    app.invoke_action("remove".into());
+    assert!(matches!(rx.try_recv(),Ok(Command::Remove(k,true)) if k=="1"));
+    app.set_pending_action(false);
+    app.invoke_cancel();
+    assert!(delete_shortcut(&app, ModifiersState::empty()));
+    assert!(!app.get_with_files());
+    app.invoke_action("remove".into());
+    assert!(matches!(rx.try_recv(),Ok(Command::Remove(k,false)) if k=="0"));
+    app.set_pending_action(false);
+    app.invoke_cancel();
+    right(&app, 318., 115.);
+    assert_eq!(app.get_menu(), 3);
+    capture(&app, "columns")?;
+    app.set_menu(0);
+    app.set_lines(view::model(vec![Line {
+        name: "Ubuntu 24.04.2 LTS.iso".into(),
+        value: "4,0 ГБ из 5,9 ГБ".into(),
+        file: true,
+        selected: true,
+        path: r"C:\Downloads\ubuntu.iso".into(),
+    }]));
+    app.set_tab(1);
+    capture(&app, "files")?;
+    right(&app, 329., 624.);
+    assert_eq!(app.get_menu(), 2);
+    capture(&app, "files-menu")?;
+    app.set_menu(0);
+    app.set_tab(0);
     click(&app, 419., 42.);
     assert!(matches!(rx.try_recv(),Ok(Command::Queue(Input::Stop(key))) if key=="0"));
     click(&app, 1180., 38.);
@@ -143,10 +203,15 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_draft().limit, 1);
     capture(&app, "settings")?;
     app.invoke_cancel();
+    prefs.brand = 1;
     prefs.theme = 2;
     app.set_prefs(prefs);
     app.window().set_size(LogicalSize::new(982., 650.));
     capture(&app, "dark")?;
+    prefs = app.get_prefs();
+    prefs.brand = 2;
+    app.set_prefs(prefs);
+    capture(&app, "shardis-dark")?;
     click(&app, 99., 620.);
     assert_eq!(app.get_modal(), 5);
     app.set_update_text("Новых сборок для этого канала нет.".into());
@@ -174,6 +239,14 @@ fn desktop_views() -> Result<()> {
         },
     ]));
     app.invoke_toggle_file(0, false);
+    app.set_modal(8);
+    app.set_conflict_root(r"C:\Downloads\Example".into());
+    app.set_conflicts(view::model(vec!["index.txt".into()]));
+    assert!(!delete_shortcut(&app, ModifiersState::SHIFT));
+    capture(&app, "overwrite")?;
+    app.invoke_cancel();
+    assert_eq!(app.get_modal(), 3);
+    assert!(matches!(rx.try_recv(), Ok(Command::Decline)));
     app.set_modal(3);
     capture(&app, "choose")?;
     app.invoke_action("confirm".into());

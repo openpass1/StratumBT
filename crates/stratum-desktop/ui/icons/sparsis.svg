@@ -1,0 +1,14 @@
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="navy" x2=".8" y2="1"><stop stop-color="#174679"/><stop offset="1" stop-color="#11163e"/></linearGradient>
+    <linearGradient id="swarm" x1=".1" y1=".1" x2=".8" y2="1"><stop stop-color="#47f0d7"/><stop offset=".5" stop-color="#43bbff"/><stop offset="1" stop-color="#af7bff"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#navy)"/>
+  <g stroke="url(#swarm)" stroke-linejoin="round" fill="none">
+    <path d="M47 18 32 10 16 19 32 32 48 45 32 54 17 46M16 19 10 32 17 46 32 32 47 18 54 32 48 45" stroke-width="2.25" opacity=".66"/>
+    <path d="M47 18C36 9 16 11 16 22C16 36 48 28 48 42C48 53 28 55 17 46" stroke-linecap="round" stroke-width="6.4"/>
+  </g>
+  <circle cx="47" cy="18" r="5.1" fill="#58e6ed"/><circle cx="16" cy="22" r="4.8" fill="#41e6d8"/>
+  <circle cx="32" cy="32" r="4.1" fill="#66cdff"/><circle cx="48" cy="42" r="4.8" fill="#838aff"/>
+  <circle cx="17" cy="46" r="5.1" fill="#aa8aff"/><circle cx="10" cy="32" r="2.7" fill="#6eceff"/><circle cx="54" cy="32" r="2.7" fill="#739fff"/>
+</svg>

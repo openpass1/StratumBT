@@ -6,6 +6,7 @@ use slint::Weak;
 use stratum_core::{Input, Queue, UpdateChannel};
 use stratumbit::{
     engine::Engine,
+    files::Plan,
     metainfo::{self, Preview, Source},
     update::{self, Update},
 };
@@ -33,6 +34,11 @@ pub enum Command {
     Inspect(Source),
     Cancel,
     Confirm(PathBuf, Vec<u32>),
+    Overwrite,
+    Decline,
+    Remove(String, bool),
+    Column(i32),
+    Brand(i32),
     Channel(UpdateChannel),
     Auto,
     Check,
@@ -45,6 +51,7 @@ struct Worker {
     ui: Weak<App>,
     view: View,
     pending: Option<Preview>,
+    replacement: Option<Plan>,
     previews: JoinSet<Result<Preview>>,
     checks: JoinSet<Result<Option<Update>>>,
     update: Option<Update>,
@@ -132,6 +139,16 @@ impl Worker {
         }
     }
 
+    async fn finish_add(&mut self, plan: Plan) -> Result<()> {
+        let preview = self.pending.as_ref().context("Снова откройте торрент")?;
+        self.engine.commit(preview, plan).await?;
+        self.view.key = preview.meta.key.clone();
+        self.view.filter = 0;
+        self.pending = None;
+        self.replacement = None;
+        Ok(())
+    }
+
     async fn command(&mut self, cmd: Command) -> Result<()> {
         let mut settings = self.engine.queue.settings().clone();
         let mut save = false;
@@ -139,8 +156,27 @@ impl Worker {
         let mut recheck = false;
         match cmd {
             Command::Quit => unreachable!(),
+            Command::Remove(key, files) => {
+                self.engine.remove(key, files).await?;
+                close = true;
+            }
+            Command::Column(index) => {
+                if index == -1 {
+                    settings.columns = stratum_core::DEFAULT_COLUMNS;
+                } else if let Some(flag) = settings.columns.get_mut(index as usize) {
+                    *flag = !*flag;
+                }
+                save = true;
+            }
+            Command::Brand(brand) => {
+                settings.brand = match brand {
+                    1 => stratum_core::Brand::Sparsis,
+                    2 => stratum_core::Brand::Shardis,
+                    _ => stratum_core::Brand::Stratum,
+                };
+                save = true;
+            }
             Command::Queue(input) => {
-                close = matches!(input, Input::Forget(_));
                 self.engine.apply(input).await?;
             }
             Command::Select(key) => self.view.key = key,
@@ -158,11 +194,14 @@ impl Worker {
                 let mut draft = view::settings(p)?;
                 draft.update_channel = settings.update_channel;
                 draft.check_updates = settings.check_updates;
+                draft.columns = settings.columns;
+                draft.brand = settings.brand;
                 settings = draft;
                 save = true;
                 close = true;
             }
             Command::Inspect(source) => {
+                self.replacement = None;
                 self.pending = None;
                 self.previews = JoinSet::new();
                 self.previews.spawn(metainfo::inspect(
@@ -172,15 +211,39 @@ impl Worker {
                 ));
             }
             Command::Cancel => {
+                self.replacement = None;
                 self.pending = None;
                 self.previews = JoinSet::new();
             }
+            Command::Decline => self.replacement = None,
             Command::Confirm(folder, files) => {
                 let preview = self.pending.as_ref().context("Снова откройте торрент")?;
-                self.engine.add(preview, &folder, files).await?;
-                self.view.key = preview.meta.key.clone();
-                self.view.filter = 0;
-                self.pending = None;
+                let plan = self.engine.plan(preview, &folder, files)?;
+                let conflicts = plan.conflicts(&preview.meta);
+                if conflicts.is_empty() {
+                    self.finish_add(plan).await?;
+                    close = true;
+                } else {
+                    let root = plan.folder().to_owned();
+                    self.replacement = Some(plan);
+                    let _ = self.ui.upgrade_in_event_loop(move |app| {
+                        if app.get_modal() == 3 {
+                            app.set_pending_action(false);
+                            app.set_conflict_root(root.into());
+                            app.set_conflicts(view::model(
+                                conflicts.into_iter().map(Into::into).collect(),
+                            ));
+                            app.set_modal(8);
+                        }
+                    });
+                }
+            }
+            Command::Overwrite => {
+                let plan = self.replacement.take().context("Повторите выбор папки")?;
+                if let Err(e) = self.finish_add(plan).await {
+                    let _ = self.ui.upgrade_in_event_loop(|app| app.set_modal(3));
+                    return Err(e);
+                }
                 close = true;
             }
             Command::Auto => {
@@ -233,6 +296,7 @@ impl Worker {
         }
         if close {
             let _ = self.ui.upgrade_in_event_loop(|app| {
+                app.set_pending_action(false);
                 app.set_magnet("".into());
                 app.set_modal(0);
                 app.set_error_message("".into());
@@ -275,6 +339,9 @@ impl Worker {
                 }
             };
             if let Err(e) = result {
+                let _ = self
+                    .ui
+                    .upgrade_in_event_loop(|app| app.set_pending_action(false));
                 error(&self.ui, e);
             }
             self.view.render(&self.engine, &self.ui, sample);
@@ -307,6 +374,7 @@ pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Comman
         ui,
         view: View::default(),
         pending: None,
+        replacement: None,
         previews: JoinSet::new(),
         checks: JoinSet::new(),
         update: None,

@@ -3,7 +3,7 @@ use std::{collections::VecDeque, num::NonZeroU32, path::Path};
 use anyhow::{Result, ensure};
 use librqbit::{Api, TorrentStatsState};
 use slint::{Model, ModelRc, SharedString, VecModel};
-use stratum_core::{Palette, Settings, Status, Theme, UpdateChannel};
+use stratum_core::{Brand, Palette, Settings, Status, Theme, UpdateChannel};
 use stratumbit::engine::{Engine, now};
 
 use crate::{App, Line, Options, Row, Sample};
@@ -33,6 +33,7 @@ pub fn prefs(s: &Settings) -> Options {
             Theme::Dark => 2,
         },
         accent: s.palette as i32,
+        brand: s.brand as i32,
         motion: s.animations,
         map: s.piece_map,
         card: s.show_card,
@@ -65,6 +66,11 @@ pub fn settings(p: Options) -> Result<Settings> {
             1 => Theme::Light,
             2 => Theme::Dark,
             _ => Theme::System,
+        },
+        brand: match p.brand {
+            1 => Brand::Sparsis,
+            2 => Brand::Shardis,
+            _ => Brand::Stratum,
         },
         palette: match p.accent {
             1 => Palette::Graphite,
@@ -150,6 +156,7 @@ fn line(name: impl Into<SharedString>, value: impl Into<SharedString>) -> Line {
     Line {
         name: name.into(),
         value: value.into(),
+        ..Default::default()
     }
 }
 
@@ -180,7 +187,11 @@ impl View {
             let live = stats.as_ref().and_then(|s| s.live.as_ref());
             let d = live.map_or(0, |l| l.download_speed.as_bytes());
             let u = live.map_or(0, |l| l.upload_speed.as_bytes());
-            let peers = live.map_or(0, |l| l.snapshot.peer_stats.live);
+            let connected = live.map_or(0, |l| l.snapshot.peer_stats.live);
+            let seeds = live
+                .map_or(0, |l| l.snapshot.peer_stats.live_seeders)
+                .min(connected);
+            let peers = connected - seeds;
             down += d;
             up += u;
             let (state, label) = match status {
@@ -214,7 +225,7 @@ impl View {
                 Status::Failed(msg) => msg.to_string(),
                 _ if checking => "Проверяем файлы на диске".into(),
                 Status::Queued => "Ожидает свободного места в очереди".into(),
-                Status::Downloading if peers == 0 => "Поиск пиров…".into(),
+                Status::Downloading if connected == 0 => "Поиск пиров…".into(),
                 _ => format!("Папка загрузки   ·   {path}"),
             };
             let progress = if total > 0 {
@@ -249,7 +260,24 @@ impl View {
                 },
                 path: path.into(),
                 note: note.into(),
-                peers: peers.to_string().into(),
+                seeds: if live.is_some() {
+                    seeds.to_string().into()
+                } else {
+                    "—".into()
+                },
+                peers: if live.is_some() {
+                    peers.to_string().into()
+                } else {
+                    "—".into()
+                },
+                magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
+                file_count: meta.map_or(0, |m| {
+                    if t.files.is_empty() {
+                        m.files.len()
+                    } else {
+                        t.files.len()
+                    }
+                }) as i32,
                 resume: matches!(
                     status,
                     Status::Stopped | Status::RetryAt(_) | Status::Failed(_)
@@ -258,7 +286,7 @@ impl View {
                     status,
                     Status::Downloading | Status::Queued | Status::RetryAt(_) | Status::Seeding
                 ),
-                forget: matches!(status, Status::Stopped | Status::Failed(_)),
+
                 raise: movable && first != Some(&t.key),
                 lower: movable && last != Some(&t.key),
             });
@@ -310,7 +338,15 @@ impl View {
                             } else {
                                 bytes(file.size)
                             };
-                            lines.push(line(file.name.as_str(), value));
+                            let mut item = line(file.name.as_str(), value);
+                            item.file = true;
+                            item.selected = selected;
+                            item.path = Path::new(current.path.as_str())
+                                .join(file.name.replace('/', std::path::MAIN_SEPARATOR_STR))
+                                .to_string_lossy()
+                                .as_ref()
+                                .into();
+                            lines.push(item);
                         }
                     }
                 }
@@ -398,10 +434,14 @@ impl View {
     pub fn render(&mut self, engine: &Engine, ui: &slint::Weak<App>, sample: bool) {
         let snap = self.snapshot(engine, sample);
         let options = prefs(engine.queue.settings());
+        let columns = engine.queue.settings().columns;
         let (filter, tab) = (self.filter, self.tab);
         let _ = ui.upgrade_in_event_loop(move |app| {
             if app.get_prefs() != options {
                 app.set_prefs(options);
+            }
+            if !app.get_columns().iter().eq(columns) {
+                app.set_columns(model(columns.to_vec()));
             }
             app.set_filter(filter);
             app.set_tab(tab);

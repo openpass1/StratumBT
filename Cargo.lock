@@ -5788,7 +5788,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stratum-core"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "rusqlite",
  "serde",
@@ -5799,7 +5799,7 @@ dependencies = [
 
 [[package]]
 name = "stratumbit"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5813,12 +5813,14 @@ dependencies = [
  "self-replace",
  "semver",
  "serde",
+ "serde_json",
  "sha2",
  "slint",
  "slint-build",
  "stratum-core",
  "tempfile",
  "tokio",
+ "winapi-util",
 ]
 
 [[package]]

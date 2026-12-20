@@ -27,6 +27,8 @@ fn restores_five_tasks_with_priority_selection_stops_preferences_and_fresh_runs(
         download_kib_per_sec: NonZeroU32::new(2048),
         upload_kib_per_sec: NonZeroU32::new(120),
         theme: Theme::Dark,
+        brand: stratum_core::Brand::Sparsis,
+        columns: [true, false, true, false, true, false, true, true, true],
         update_channel: UpdateChannel::PreRelease,
         check_updates: false,
         animations: false,

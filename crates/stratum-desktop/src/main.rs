@@ -3,14 +3,14 @@
 mod service;
 mod view;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use slint::{
     ComponentHandle, Model,
     winit_030::{
         EventResult, WinitWindowAccessor,
         winit::{
             event::{ElementState, WindowEvent},
-            keyboard::{Key, NamedKey},
+            keyboard::{Key, ModifiersState, NamedKey},
         },
     },
 };
@@ -39,6 +39,78 @@ fn inspect(app: &App, tx: &Sender, source: Source) {
     let _ = tx.send(Command::Inspect(source));
 }
 
+fn show_in_explorer(path: &str, select: bool) -> Result<()> {
+    let path = std::path::Path::new(path);
+    ensure!(path.is_absolute(), "Папка не указана");
+    ensure!(
+        if select {
+            path.is_file()
+        } else {
+            path.is_dir()
+        },
+        "Файл или папка недоступны"
+    );
+    let mut command = std::process::Command::new("explorer.exe");
+    if select {
+        command.arg("/select,");
+    }
+    command
+        .arg(path)
+        .spawn()
+        .context("Не удалось открыть Проводник")?;
+    Ok(())
+}
+
+fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
+    let key = row.key.to_string();
+    let input = match name {
+        "resume" => Input::Resume(key),
+        "stop" => Input::Stop(key),
+        "up" => Input::Move(key, Direction::Up),
+        "down" => Input::Move(key, Direction::Down),
+        "folder" => return show_in_explorer(&row.path, false),
+        "reveal" => return show_in_explorer(&file.path, true),
+        "magnet" | "file-path" | "file-name" => {
+            let value = match name {
+                "magnet" => row.magnet,
+                "file-path" => file.path,
+                _ => file.name,
+            };
+            ensure!(!value.is_empty(), "Нет данных для копирования");
+            arboard::Clipboard::new()?.set_text(value.to_string())?;
+            return Ok(());
+        }
+        "files" => {
+            let _ = tx.send(Command::Select(key));
+            let _ = tx.send(Command::Tab(1));
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let _ = tx.send(Command::Queue(input));
+    Ok(())
+}
+
+fn delete_shortcut(app: &App, modifiers: ModifiersState) -> bool {
+    if app.get_modal() != 0
+        || app.get_pending_action()
+        || modifiers
+            .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
+    {
+        return false;
+    }
+    let row = if app.get_menu() == 1 {
+        app.get_menu_row()
+    } else {
+        app.get_current()
+    };
+    if row.key.is_empty() || app.get_menu() > 1 {
+        return false;
+    }
+    app.invoke_request_remove(row, modifiers.shift_key());
+    true
+}
+
 fn action(app: &App, tx: &Sender, name: &str) {
     app.set_error_message("".into());
     let key = app.get_current().key.to_string();
@@ -47,7 +119,21 @@ fn action(app: &App, tx: &Sender, name: &str) {
         "stop" => Command::Queue(Input::Stop(key)),
         "up" => Command::Queue(Input::Move(key, Direction::Up)),
         "down" => Command::Queue(Input::Move(key, Direction::Down)),
-        "forget" => Command::Queue(Input::Forget(key)),
+        "remove" => {
+            if app.get_pending_action() || app.get_modal() != 6 {
+                return;
+            }
+            app.set_pending_action(true);
+            Command::Remove(app.get_remove_row().key.to_string(), app.get_with_files())
+        }
+        "decline" => Command::Decline,
+        "overwrite" => {
+            if app.get_pending_action() || app.get_modal() != 8 {
+                return;
+            }
+            app.set_pending_action(true);
+            Command::Overwrite
+        }
         "card" => Command::Card,
         "file" => {
             if let Some(path) = rfd::FileDialog::new()
@@ -81,14 +167,20 @@ fn action(app: &App, tx: &Sender, name: &str) {
             selection(app);
             return;
         }
-        "confirm" => Command::Confirm(
-            app.get_folder().as_str().into(),
-            app.get_choices()
-                .iter()
-                .filter(|f| f.checked)
-                .map(|f| f.id as u32)
-                .collect(),
-        ),
+        "confirm" => {
+            if app.get_pending_action() || app.get_modal() != 3 {
+                return;
+            }
+            app.set_pending_action(true);
+            Command::Confirm(
+                app.get_folder().as_str().into(),
+                app.get_choices()
+                    .iter()
+                    .filter(|f| f.checked)
+                    .map(|f| f.id as u32)
+                    .collect(),
+            )
+        }
         "cancel" => Command::Cancel,
         "auto" => Command::Auto,
         "stable" => Command::Channel(UpdateChannel::Stable),
@@ -105,6 +197,25 @@ fn bind(app: &App, tx: Sender) {
     app.set_version(update::VERSION.into());
     app.set_update_text("Нажмите «Проверить», чтобы найти новую версию.".into());
     app.set_counts(view::model(vec![0; 6]));
+    app.set_columns(view::model(stratum_core::DEFAULT_COLUMNS.to_vec()));
+    let send = tx.clone();
+    app.on_column(move |i| {
+        let _ = send.send(Command::Column(i));
+    });
+    let send = tx.clone();
+    app.on_brand(move |i| {
+        let _ = send.send(Command::Brand(i));
+    });
+    let weak = app.as_weak();
+    let send = tx.clone();
+    app.on_row_action(move |name, row, file| {
+        if let Some(app) = weak.upgrade() {
+            app.set_error_message("".into());
+            if let Err(e) = menu_action(&send, &name, row, file) {
+                app.set_error_message(format!("{e:#}").into());
+            }
+        }
+    });
     let weak = app.as_weak();
     app.on_toggle_file(move |idx, value| {
         if let Some(app) = weak.upgrade() {
@@ -144,7 +255,7 @@ fn bind(app: &App, tx: Sender) {
         }
     });
     let weak = app.as_weak();
-    let mut ctrl = false;
+    let mut modifiers = ModifiersState::empty();
     app.window().on_winit_window_event(move |_, event| {
         let Some(app) = weak.upgrade() else {
             return EventResult::Propagate;
@@ -160,14 +271,23 @@ fn bind(app: &App, tx: Sender) {
                     app.set_error_message("Перетащите файл .torrent".into());
                 }
             }
-            WindowEvent::ModifiersChanged(m) => ctrl = m.state().control_key(),
+            WindowEvent::ModifiersChanged(m) => modifiers = m.state(),
+            WindowEvent::Focused(false) => {
+                modifiers = ModifiersState::empty();
+                app.set_menu(0);
+            }
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed && !event.repeat =>
             {
                 match &event.logical_key {
+                    Key::Named(NamedKey::Escape) if app.get_menu() != 0 => app.set_menu(0),
                     Key::Named(NamedKey::Escape) if app.get_modal() != 0 => app.invoke_cancel(),
+                    Key::Named(NamedKey::Delete) if delete_shortcut(&app, modifiers) => (),
                     Key::Character(c)
-                        if ctrl && app.get_modal() == 0 && c.eq_ignore_ascii_case("v") =>
+                        if modifiers.control_key()
+                            && app.get_modal() == 0
+                            && app.get_menu() == 0
+                            && c.eq_ignore_ascii_case("v") =>
                     {
                         if let Ok(url) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
                             && url.trim().starts_with("magnet:?")
@@ -177,7 +297,10 @@ fn bind(app: &App, tx: Sender) {
                         }
                     }
                     Key::Character(c)
-                        if ctrl && app.get_modal() == 0 && c.eq_ignore_ascii_case("o") =>
+                        if modifiers.control_key()
+                            && app.get_modal() == 0
+                            && app.get_menu() == 0
+                            && c.eq_ignore_ascii_case("o") =>
                     {
                         action(&app, &tx, "file")
                     }
@@ -197,18 +320,20 @@ mod tray {
     slint::slint! {
         #[edition = "1.19"]
         export component Tray inherits SystemTrayIcon {
-            icon: @image-url("../ui/icons/stratum.svg");
-            tooltip: "StratumBiT";
+            in property <image> mark: @image-url("../ui/icons/stratum.svg");
+            in property <string> product: "StratumBiT";
+            icon: mark;
+            tooltip: product;
             callback restore();
             callback quit();
             clicked => { root.restore(); }
             Menu {
-                MenuItem { title: "Открыть StratumBiT"; activated => { root.restore(); } }
+                MenuItem { title: "Открыть " + root.product; activated => { root.restore(); } }
                 MenuItem { title: "Выход"; activated => { root.quit(); } }
             }
         }
     }
-    pub fn setup(app: &App) -> Result<Tray> {
+    pub fn setup(app: &App) -> Result<()> {
         let tray = Tray::new()?;
         let weak = app.as_weak();
         tray.on_restore(move || {
@@ -233,7 +358,11 @@ mod tray {
             }
             slint::CloseRequestResponse::HideWindow
         });
-        Ok(tray)
+        app.on_rebrand(move |mark, product| {
+            tray.set_mark(mark);
+            tray.set_product(product);
+        });
+        Ok(())
     }
 }
 
@@ -249,7 +378,7 @@ fn run() -> Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx.clone());
     #[cfg(windows)]
-    let _tray = tray::setup(&app)?;
+    tray::setup(&app)?;
     app.show()?;
     let ui = app.as_weak();
     let worker = std::thread::spawn(move || {

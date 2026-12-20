@@ -42,6 +42,7 @@ export component Action inherits Rectangle {
     in property <bool> primary;
     in property <bool> selected;
     in property <bool> danger;
+    in property <bool> destructive;
     in property <bool> enabled: true;
     in property <bool> vertical;
     in property <bool> has-icon: true;
@@ -55,7 +56,7 @@ export component Action inherits Rectangle {
     preferred-width: vertical ? 83px : 100px;
     border-radius: 8px;
     opacity: enabled ? 1 : 0.38;
-    background: primary ? (area.pressed ? Colors.main.darker(13%) : area.has-hover ? Colors.main.brighter(8%) : Colors.main)
+    background: destructive ? (area.has-hover ? #b0273f : #c83950) : primary ? (area.pressed ? Colors.main.darker(13%) : area.has-hover ? Colors.main.brighter(8%) : Colors.main)
         : area.pressed || selected ? Colors.selected : area.has-hover ? Colors.hover : transparent;
     animate background { duration: Colors.motion ? 110ms : 0ms; }
     property <color> tone: primary ? white : selected ? Colors.ink : Colors.text;

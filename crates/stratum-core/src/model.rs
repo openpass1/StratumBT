@@ -29,6 +29,17 @@ pub enum Palette {
     Neutral,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Brand {
+    #[default]
+    Stratum,
+    Sparsis,
+    Shardis,
+}
+
+// Size, progress, state, down, up, ETA, seeds, peers, downloaded.
+pub const DEFAULT_COLUMNS: [bool; 9] = [true, true, true, true, true, true, true, true, false];
+
 /// Concurrency and rate limits use `None` for unlimited. Timeouts are positive,
 /// even while smart queueing is disabled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +56,8 @@ pub struct Settings {
     pub default_directory: Option<String>,
     pub theme: Theme,
     pub palette: Palette,
+    pub brand: Brand,
+    pub columns: [bool; 9],
     pub show_card: bool,
     pub minimize_to_tray: bool,
     pub update_channel: UpdateChannel,
@@ -67,6 +80,8 @@ impl Default for Settings {
             default_directory: None,
             theme: Theme::System,
             palette: Palette::Ocean,
+            brand: Brand::default(),
+            columns: DEFAULT_COLUMNS,
             show_card: false,
             minimize_to_tray: false,
             update_channel: UpdateChannel::Stable,

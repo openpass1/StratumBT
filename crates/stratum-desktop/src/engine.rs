@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -14,7 +14,10 @@ use librqbit::{
 };
 use stratum_core::{Effect, Input, Queue, Report, RunId, Settings, Status, Torrent, Transfer};
 
-use crate::metainfo::{Meta, Preview};
+use crate::{
+    files::{self, Plan, SelectiveStorage},
+    metainfo::{Meta, Preview},
+};
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -44,6 +47,7 @@ impl Engine {
             .entries()
             .iter()
             .filter_map(|e| {
+                files::check_source(e.torrent(), &cache).ok()?;
                 let (m, _) = Meta::load(e.torrent()).ok()?;
                 Some((m.key.clone(), Arc::new(m)))
             })
@@ -76,27 +80,94 @@ impl Engine {
         self.log.truncate(100);
     }
 
-    pub async fn add(&mut self, preview: &Preview, parent: &Path, files: Vec<u32>) -> Result<()> {
-        let key = &preview.meta.key;
+    fn occupied(&self, except: &str) -> Result<HashSet<String>> {
+        let mut names = HashSet::new();
+        for entry in self.queue.entries() {
+            let t = entry.torrent();
+            if t.key != except
+                && let Some(meta) = self.meta.get(&t.key)
+            {
+                names.extend(files::names(t, meta)?);
+            }
+        }
+        Ok(names)
+    }
+
+    pub fn plan(&self, preview: &Preview, parent: &Path, ids: Vec<u32>) -> Result<Plan> {
         ensure!(
-            !self.queue.entries().iter().any(|e| e.torrent().key == *key),
+            !self
+                .queue
+                .entries()
+                .iter()
+                .any(|e| e.torrent().key == preview.meta.key),
             "Торрент уже в списке"
         );
-        let torrent = preview.prepare(&self.cache, parent, files)?;
+        Plan::new(preview, &self.cache, parent, ids, &self.occupied("")?)
+    }
+
+    pub async fn commit(&mut self, preview: &Preview, plan: Plan) -> Result<()> {
+        self.drain().await?;
+        let key = &preview.meta.key;
+        ensure!(
+            &plan.torrent.key == key
+                && !self.queue.entries().iter().any(|e| &e.torrent().key == key),
+            "Список изменился, повторите добавление"
+        );
+        let mut reserved = plan.reserve(preview, &self.cache)?;
+        let effects = self.queue.apply(now(), Input::Add(plan.torrent))?;
+        reserved.committed = true;
         self.meta.insert(key.clone(), preview.meta.clone());
         self.peers.insert(key.clone(), preview.peers.clone());
-        self.apply(Input::Add(torrent)).await
+        self.effects(effects).await?;
+        self.drain().await
+    }
+
+    #[cfg(test)]
+    async fn add(&mut self, preview: &Preview, parent: &Path, ids: Vec<u32>) -> Result<()> {
+        let plan = self.plan(preview, parent, ids)?;
+        ensure!(
+            plan.conflicts(&preview.meta).is_empty(),
+            "Требуется подтверждение"
+        );
+        self.commit(preview, plan).await
+    }
+
+    pub async fn remove(&mut self, key: String, with_files: bool) -> Result<()> {
+        // Acknowledge the stop and drop all open handles before touching data.
+        self.apply(Input::Stop(key.clone())).await?;
+        let entry = self
+            .queue
+            .entries()
+            .iter()
+            .find(|e| e.torrent().key == key)
+            .context("Торрент уже удалён")?;
+        ensure!(entry.run_id().is_none(), "Сначала дождитесь остановки");
+        if with_files {
+            let t = entry.torrent();
+            files::check_source(t, &self.cache)?;
+            let (meta, _) =
+                Meta::load(t).context("Не удалось проверить список файлов. Данные сохранены")?;
+            files::remove_selected(t, &meta, &self.occupied(&key)?)?;
+        }
+        self.apply(Input::Forget(key)).await
     }
 
     async fn start(&mut self, t: &Torrent) -> Result<Arc<ManagedTorrent>> {
+        files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
         let folder = t.directory.as_deref().context("Не указана папка")?;
-        meta.check_paths(Path::new(folder), false)?;
+        files::before_start(t, &meta)?;
         self.meta.insert(t.key.clone(), Arc::new(meta));
         let options = AddTorrentOptions {
             // Gate network activity on the result of the local recheck.
             paused: true,
             overwrite: true,
+            storage_factory: (!t.files.is_empty()).then(|| {
+                Box::new(SelectiveStorage {
+                    ids: t.files.clone(),
+                    scratch: Path::new(&t.source).with_extension("parts"),
+                }) as librqbit::storage::BoxStorageFactory
+            }),
             output_folder: Some(folder.to_owned()),
             only_files: (!t.files.is_empty())
                 .then(|| t.files.iter().map(|&id| id as usize).collect()),
@@ -127,7 +198,12 @@ impl Engine {
         self.drain().await?;
         let configure = matches!(input, Input::Configure(_));
         let forgotten = if let Input::Forget(key) = &input {
-            Some(key.clone())
+            self.queue
+                .entries()
+                .iter()
+                .map(|e| e.torrent())
+                .find(|t| &t.key == key)
+                .cloned()
         } else {
             None
         };
@@ -135,12 +211,10 @@ impl Engine {
         if configure {
             self.limits(self.queue.settings());
         }
-        if let Some(key) = forgotten {
-            self.meta.remove(&key);
-            self.peers.remove(&key);
-            if key.len() == 40 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                let _ = std::fs::remove_file(self.cache.join(format!("{key}.torrent")));
-            }
+        if let Some(t) = forgotten {
+            let meta = self.meta.remove(&t.key);
+            self.peers.remove(&t.key);
+            files::forget(&self.cache, &t, meta.as_deref());
         }
         self.effects(effects).await?;
         self.drain().await
@@ -210,7 +284,15 @@ impl Engine {
                 continue;
             };
             let stats = handle.stats();
-            let downloaded = stats.progress_bytes;
+            // Piece totals can include bytes from adjacent, skipped files.
+            let ids = &entry.torrent().files;
+            let downloaded = if ids.is_empty() || stats.file_progress.is_empty() {
+                stats.progress_bytes
+            } else {
+                ids.iter()
+                    .filter_map(|&id| stats.file_progress.get(id as usize))
+                    .sum()
+            };
             let report = match stats.state {
                 _ if entry.status() == Status::Stopping => Report::Stopped,
                 State::Initializing { .. } => Report::Checking,
@@ -285,12 +367,12 @@ mod tests {
         let seed = home.path().join("seed");
         let target = home.path().join("downloads");
         let db = home.path().join("queue.db");
-        let cache = home.path().join("metadata");
+        let cache = home.path().join("profile").join("metadata");
         fs::create_dir(&seed)?;
         fs::create_dir(&target)?;
-        let data = vec![71u8; 512 * 1024];
+        let data = vec![71u8; 512 * 1024 + 777];
         fs::write(seed.join("test.bin"), &data)?;
-        fs::write(seed.join("other.bin"), vec![1; 128 * 1024])?;
+        fs::write(seed.join("other.bin"), vec![1; 128 * 1024 + 511])?;
         let seeder = local(&seed).await?;
         let (torrent, handle) = seeder
             .create_and_serve_torrent(
@@ -324,6 +406,12 @@ mod tests {
             .id;
         let key = preview.meta.key.clone();
         let mut engine = Engine::new(Queue::open(&db)?, receiver.clone(), cache.clone());
+        let folder = target.join("seed");
+        fs::create_dir(&folder)?;
+        let skipped = folder.join("other.bin");
+        let extra = folder.join("unrelated.txt");
+        fs::write(&skipped, b"do not touch")?;
+        fs::write(&extra, b"keep me")?;
         engine.add(&preview, &target, vec![id]).await?;
         assert!(engine.add(&magnet, &target, vec![id]).await.is_err());
         fs::remove_file(path)?;
@@ -364,10 +452,39 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         assert_eq!(fs::read(&dest)?, data);
-        restored.apply(Input::Stop(key.clone())).await?;
-        restored.apply(Input::Forget(key)).await?;
+        // Del on an active seed keeps everything, including skipped neighbours.
+        restored.remove(key.clone(), false).await?;
+        assert!(restored.active.is_empty() && restored.queue.entries().is_empty());
+        assert_eq!(fs::read(&dest)?, data);
+        assert_eq!(fs::read(&skipped)?, b"do not touch");
+        // A dismissed overwrite and a stale confirmation must be harmless.
+        let plan = restored.plan(&preview, &target, vec![id])?;
+        assert_eq!(plan.conflicts(&preview.meta), ["test.bin"]);
+        drop(plan);
         assert!(restored.add(&preview, &target, vec![id]).await.is_err());
-        assert_eq!(fs::read(dest)?, data);
+        assert_eq!(fs::read(&dest)?, data);
+        let stale = restored.plan(&preview, &target, vec![id])?;
+        fs::write(&dest, b"another version")?;
+        assert!(restored.commit(&preview, stale).await.is_err());
+        assert!(restored.queue.entries().is_empty());
+        assert_eq!(fs::read(&dest)?, b"another version");
+        // Explicit overwrite repairs the data. Shift+Del only removes that file.
+        let confirmed = restored.plan(&preview, &target, vec![id])?;
+        restored.commit(&preview, confirmed).await?;
+        loop {
+            restored.tick().await?;
+            match restored.queue.entries()[0].status() {
+                Status::Failed(e) => anyhow::bail!("overwrite failed: {e}"),
+                Status::Seeding => break,
+                _ => tokio::time::sleep(Duration::from_millis(80)).await,
+            }
+        }
+        assert_eq!(fs::read(&dest)?, data);
+        restored.remove(key, true).await?;
+        assert!(restored.active.is_empty() && restored.queue.entries().is_empty());
+        assert!(!dest.exists());
+        assert_eq!(fs::read(skipped)?, b"do not touch");
+        assert_eq!(fs::read(extra)?, b"keep me");
         receiver.stop().await;
         seeder.stop().await;
         Ok(())
