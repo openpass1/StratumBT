@@ -10,7 +10,8 @@ use std::{
 };
 
 /// One already authorized, independent, seekable file, opened for ordinary
-/// reads and writes (never append). For an unselected entry this **must** be
+/// reads and writes (never append), or read-only for disk seeding and offline
+/// checks with `download_to_disk`. For an unselected entry this **must** be
 /// dedicated scratch storage. Never pass the user's skipped file.
 #[derive(Debug)]
 pub struct Part {
@@ -238,15 +239,20 @@ impl Storage {
         })
     }
 
-    /// Synchronize both selected and scratch files. A scratch file may be
-    /// sparse or shorter than its logical length. Selected files must be full.
-    pub fn finish(&mut self) -> io::Result<()> {
+    pub(crate) fn validate_complete(&self) -> io::Result<()> {
         for entry in &self.entries {
             entry.check_size()?;
             if entry.part.selected && entry.part.len != 0 && !entry.contains(0, entry.part.len) {
                 return Err(incomplete());
             }
         }
+        Ok(())
+    }
+
+    /// Synchronize both selected and scratch files. A scratch file may be
+    /// sparse or shorter than its logical length. Selected files must be full.
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.validate_complete()?;
         for entry in &self.entries {
             entry.part.file.sync_all()?;
         }

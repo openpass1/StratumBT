@@ -1,6 +1,6 @@
 //! Hold back disk acknowledgements while a real sender keeps uploading.
 //! Reaching capacity is synchronized by jobs, not inferred from elapsed time.
-use super::{CAPACITY, Clock, Job, Session, Storage, V1, Worker, channel, execute};
+use super::{Buffer, CAPACITY, Clock, Job, Session, Storage, V1, Worker, channel, execute};
 use crate::{
     picker::Picker,
     pieces::{BLOCK_SIZE, Piece},
@@ -119,12 +119,13 @@ fn pressure(failure: Option<ErrorKind>) -> io::Result<()> {
             jobs.recv_timeout(Duration::from_millis(50)),
             Err(RecvTimeoutError::Timeout)
         ));
+        let mut buffer = Buffer::Snapshot(&mut snapshot);
         if let Some(reason) = failure {
             if reason == ErrorKind::Interrupted {
                 // Bytes on disk alone do not authorize a HAVE. Stop between
                 // the physical writes and the coordinator's acknowledgements.
                 for job in batch {
-                    execute(meta, job, &mut storage, &mut snapshot)?;
+                    execute(meta, job, &mut storage, &mut buffer)?;
                 }
                 options.stop.store(true, Ordering::Release);
             } else {
@@ -141,7 +142,7 @@ fn pressure(failure: Option<ErrorKind>) -> io::Result<()> {
             let _ = server.join().unwrap();
         } else {
             for job in batch.into_iter().chain(jobs) {
-                let report = execute(meta, job, &mut storage, &mut snapshot)?;
+                let report = execute(meta, job, &mut storage, &mut buffer)?;
                 assert!(reports.try_send(Ok(report)).is_ok());
             }
             network.join().unwrap()?;

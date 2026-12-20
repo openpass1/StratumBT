@@ -8,7 +8,7 @@ mod net;
 #[path = "swarm.rs"]
 mod swarm;
 
-pub use swarm::{SwarmOptions, SwarmResult, SwarmStats};
+pub use swarm::{DiskResult, DiskVerified, SwarmOptions, SwarmResult, SwarmStats};
 
 use std::{
     fs::File,
@@ -21,7 +21,8 @@ use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 use codec::{Connection, Event, FRAME_CAPACITY};
 
-const MAX_FILE: u64 = 64 * 1024 * 1024;
+const MAX_SNAPSHOT: u64 = 64 * 1024 * 1024;
+const MAX_PIECES: usize = 65_536;
 const MAX_PIECE: u32 = 4 * 1024 * 1024;
 const WINDOW: usize = 8;
 const PEER: u64 = 1;
@@ -59,14 +60,16 @@ impl std::fmt::Debug for Verified<'_> {
 }
 
 impl<'a> V1<'a> {
-    /// Limit both memory and bitfield size before establishing a connection.
+    /// Bounds the v1 bitfield to 8 KiB and each complete piece to 4 MiB.
+    /// Use [`Self::download_to_disk`] above the 64 MiB snapshot limit.
     pub fn new(
         info_hash: [u8; 20],
         length: u64,
         piece_size: u32,
         hashes: &'a [[u8; 20]],
     ) -> io::Result<Self> {
-        if !(1..=MAX_FILE).contains(&length)
+        if length == 0
+            || hashes.len() > MAX_PIECES
             || !(BLOCK_SIZE..=MAX_PIECE).contains(&piece_size)
             || length.div_ceil(u64::from(piece_size)) != hashes.len() as u64
         {
@@ -83,16 +86,30 @@ impl<'a> V1<'a> {
         })
     }
 
+    fn snapshot_len(&self) -> io::Result<usize> {
+        if self.length > MAX_SNAPSHOT {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "snapshot exceeds 64 MiB, use download_to_disk",
+            ));
+        }
+        Ok(self.length as usize)
+    }
+
+    fn piece_offset(&self, index: u32) -> u64 {
+        u64::from(index) * u64::from(self.piece_size)
+    }
+
     fn piece_len(&self, index: u32) -> io::Result<u32> {
         if index as usize >= self.hashes.len() {
             return Err(invalid("unknown piece index"));
         }
-        let left = self.length - u64::from(index) * u64::from(self.piece_size);
+        let left = self.length - self.piece_offset(index);
         Ok(left.min(u64::from(self.piece_size)) as u32)
     }
 
-    fn offset(&self, block: Block) -> usize {
-        block.index as usize * self.piece_size as usize + block.begin as usize
+    fn offset(&self, block: Block) -> u64 {
+        self.piece_offset(block.index) + u64::from(block.begin)
     }
 
     fn matches(&self, index: u32, piece: &[u8]) -> bool {
@@ -102,12 +119,13 @@ impl<'a> V1<'a> {
 
     /// Validate a local seed before advertising any of its pieces.
     pub fn verify(&self, file: &mut File) -> io::Result<Verified<'a>> {
+        let len = self.snapshot_len()?;
         let stat = file.metadata()?;
         if !stat.is_file() || stat.len() != self.length {
             return Err(invalid("unexpected seed size"));
         }
         file.rewind()?;
-        let mut bytes = vec![0; self.length as usize];
+        let mut bytes = vec![0; len];
         file.read_exact(&mut bytes)?;
         for (index, piece) in bytes.chunks(self.piece_size as usize).enumerate() {
             if !self.matches(index as u32, piece) {
@@ -128,6 +146,7 @@ impl<'a> V1<'a> {
     /// Download into a new, empty, readable and writable file. On error the
     /// caller owns the incomplete file. Only a successful result can seed.
     pub fn download(&self, seed: SocketAddr, file: &mut File) -> io::Result<Verified<'a>> {
+        let len = self.snapshot_len()?;
         let stat = file.metadata()?;
         if !stat.is_file() || stat.len() != 0 {
             return Err(io::Error::new(
@@ -137,7 +156,7 @@ impl<'a> V1<'a> {
         }
         let mut peer = Connection::connect(seed, self)?;
         peer.interested()?;
-        let mut bytes = vec![0; self.length as usize];
+        let mut bytes = vec![0; len];
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut offset = 0;
         for index in 0..self.hashes.len() as u32 {
@@ -201,19 +220,17 @@ impl<'a> V1<'a> {
                     if !piece.receive(req, b) {
                         return Err(invalid("stale block reservation"));
                     }
-                    file.seek(SeekFrom::Start(self.offset(b) as u64))
+                    file.seek(SeekFrom::Start(self.offset(b)))
                         .and_then(|_| file.write_all(data))
                         .inspect_err(|_| {
                             piece.write_failed(req);
                         })?;
                     if let Some(check) = piece.written(req) {
-                        file.seek(SeekFrom::Start(
-                            u64::from(index) * u64::from(self.piece_size),
-                        ))
-                        .and_then(|_| file.read_exact(snapshot))
-                        .inspect_err(|_| {
-                            piece.check_failed(check);
-                        })?;
+                        file.seek(SeekFrom::Start(self.piece_offset(index)))
+                            .and_then(|_| file.read_exact(snapshot))
+                            .inspect_err(|_| {
+                                piece.check_failed(check);
+                            })?;
                         if !piece.checked(check, self.matches(index, snapshot))
                             || !piece.verified()
                             || piece.progress() != len
@@ -255,25 +272,42 @@ impl Verified<'_> {
         stream: TcpStream,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
     ) -> io::Result<u64> {
-        let mut peer = Connection::accept(stream, &self.meta)?;
-        peer.advertise(&self.have)?;
+        self.meta
+            .serve(stream, &self.have, codec::TRANSFER_LIMIT, |peer, b| {
+                // Only bounded snapshots can reach this path.
+                let start = self.meta.offset(b) as usize;
+                let block = &self.bytes[start..start + b.len as usize];
+                reserve(b.len)?;
+                peer.send_block(b, block)
+            })
+    }
+}
+
+impl V1<'_> {
+    // Both serving modes enforce the same handshake, choke and range rules.
+    fn serve(
+        &self,
+        stream: TcpStream,
+        have: &[bool],
+        limit: std::time::Duration,
+        mut send: impl FnMut(&mut Connection, Block) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let mut peer = Connection::accept(stream, self, limit)?;
+        peer.advertise(have)?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
         let mut unchoked = false;
         loop {
-            match peer.receive(&self.meta, &mut frame)? {
+            match peer.receive(self, &mut frame)? {
                 Event::Interested if !unchoked => {
                     peer.unchoke()?;
                     unchoked = true;
                 }
                 Event::Request(b) if unchoked => {
-                    if !self.has_piece(b.index) {
+                    if !have[b.index as usize] {
                         return Err(invalid("request for an unavailable piece"));
                     }
-                    let start = self.meta.offset(b);
-                    let block = &self.bytes[start..start + b.len as usize];
-                    reserve(b.len)?;
-                    peer.send_block(b, block)?;
+                    send(&mut peer, b)?;
                     sent += u64::from(b.len);
                 }
                 Event::Request(_) => return Err(invalid("request before unchoke")),

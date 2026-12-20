@@ -10,7 +10,7 @@ use std::{
 
 use tokio::{runtime::Builder, sync::mpsc};
 
-use super::{Clock, V1, session::Session};
+use super::{Buffer, Clock, V1, session::Session};
 use crate::{
     pieces::{Check, Request},
     storage::Storage,
@@ -86,18 +86,22 @@ impl Queue {
     }
 }
 
-fn execute(meta: V1<'_>, job: Job, storage: &mut Storage, bytes: &mut [u8]) -> io::Result<Done> {
+fn execute(
+    meta: V1<'_>,
+    job: Job,
+    storage: &mut Storage,
+    buffer: &mut Buffer<'_>,
+) -> io::Result<Done> {
     match job {
         Job::Write(req, data) => {
-            storage.write(meta.offset(req.block) as u64, &data)?;
+            storage.write(meta.offset(req.block), &data)?;
             Ok(Done::Written(req))
         }
         Job::Check(check) => {
             let index = check.index();
-            let start = index as usize * meta.piece_size as usize;
-            let snapshot = &mut bytes[start..start + meta.piece_len(index)? as usize];
-            storage.read(start as u64, snapshot)?;
-            Ok(Done::Checked(check, meta.matches(index, snapshot)))
+            let piece = buffer.piece(meta, index)?;
+            storage.read(meta.piece_offset(index), piece)?;
+            Ok(Done::Checked(check, meta.matches(index, piece)))
         }
     }
 }
@@ -108,7 +112,7 @@ pub(super) fn run(
     peers: &[SocketAddr],
     session: &mut Session<'_>,
     storage: &mut Storage,
-    bytes: &mut [u8],
+    buffer: &mut Buffer<'_>,
 ) -> io::Result<()> {
     let (queue, Worker { jobs, reports }) = channel();
     thread::scope(|scope| {
@@ -126,7 +130,7 @@ pub(super) fn run(
             }
             let result = clock
                 .check()
-                .and_then(|_| execute(meta, job, storage, bytes));
+                .and_then(|_| execute(meta, job, storage, buffer));
             let failed = result.is_err();
             if reports.try_send(result).is_err() || failed {
                 break;

@@ -3,8 +3,12 @@
 
 #[path = "swarm/disk.rs"]
 mod disk;
+#[path = "swarm/seed.rs"]
+mod seed;
 #[path = "swarm/session.rs"]
 mod session;
+
+pub use seed::DiskVerified;
 
 use std::{
     io::{self, ErrorKind},
@@ -89,6 +93,33 @@ pub struct SwarmResult<'a> {
     pub stats: SwarmStats,
 }
 
+/// A checked disk layout and counters. No payload data or file handles survive.
+#[derive(Debug)]
+pub struct DiskResult<'a> {
+    pub verified: DiskVerified<'a>,
+    pub stats: SwarmStats,
+}
+
+// Only the snapshot API retains the contents of every checked piece. Disk
+// transfers share one scratch slice between resume checks and the disk queue.
+enum Buffer<'a> {
+    Snapshot(&'a mut [u8]),
+    Disk(&'a mut [u8]),
+}
+
+impl Buffer<'_> {
+    fn piece(&mut self, meta: V1<'_>, index: u32) -> io::Result<&mut [u8]> {
+        let len = meta.piece_len(index)? as usize;
+        Ok(match self {
+            Self::Snapshot(bytes) => {
+                let at = meta.piece_offset(index) as usize;
+                &mut bytes[at..at + len]
+            }
+            Self::Disk(scratch) => &mut scratch[..len],
+        })
+    }
+}
+
 impl<'a> V1<'a> {
     /// Recheck the selected pieces first, then download only what is missing.
     /// Each unselected file needs separate scratch storage for boundary bytes.
@@ -102,6 +133,52 @@ impl<'a> V1<'a> {
         files: Vec<Part>,
         options: &SwarmOptions,
     ) -> io::Result<SwarmResult<'a>> {
+        let mut bytes = vec![0; self.snapshot_len()?];
+        let (have, stats) =
+            self.transfer(peers, files, options, &mut Buffer::Snapshot(&mut bytes))?;
+        Ok(SwarmResult {
+            verified: Verified {
+                meta: *self,
+                bytes,
+                have,
+            },
+            stats,
+        })
+    }
+
+    /// Check existing data and fetch missing pieces using a single piece
+    /// buffer, plus bounded network and disk queues. Same selection, ownership
+    /// and cancellation rules as [`Self::download_swarm`]. Passing no peers
+    /// allows a read-only check, which fails if any selected piece is missing.
+    /// Reopen the authorized files and repeat this call to resume after a stop.
+    pub fn download_to_disk(
+        &self,
+        peers: &[SocketAddr],
+        files: Vec<Part>,
+        options: &SwarmOptions,
+    ) -> io::Result<DiskResult<'a>> {
+        let layout = files.iter().map(|p| (p.len, p.selected)).collect();
+        let mut scratch = vec![0; self.piece_len(0)? as usize];
+        let (have, stats) =
+            self.transfer(peers, files, options, &mut Buffer::Disk(&mut scratch))?;
+        Ok(DiskResult {
+            verified: DiskVerified {
+                meta: *self,
+                have,
+                layout,
+                upload_timeout: codec::TRANSFER_LIMIT,
+            },
+            stats,
+        })
+    }
+
+    fn transfer(
+        &self,
+        peers: &[SocketAddr],
+        files: Vec<Part>,
+        options: &SwarmOptions,
+        buffer: &mut Buffer<'_>,
+    ) -> io::Result<(Vec<bool>, SwarmStats)> {
         let clock = Clock {
             options,
             start: Instant::now(),
@@ -127,12 +204,12 @@ impl<'a> V1<'a> {
             by_peer: vec![0; peers.len()],
             ..Default::default()
         };
-        let mut bytes = vec![0; self.length as usize];
         let mut pieces = Vec::with_capacity(self.hashes.len());
         let mut have = vec![false; self.hashes.len()];
-        for (i, slice) in bytes.chunks_mut(self.piece_size as usize).enumerate() {
+        for (i, present) in have.iter_mut().enumerate() {
             clock.check()?;
-            let offset = i as u64 * u64::from(self.piece_size);
+            let offset = self.piece_offset(i as u32);
+            let slice = buffer.piece(*self, i as u32)?;
             let len = slice.len() as u32;
             let selected = storage.selected(offset, len);
             if selected == 0 {
@@ -149,7 +226,7 @@ impl<'a> V1<'a> {
                 Err(e) => return Err(e),
             };
             piece.checked(check, valid);
-            have[i] = piece.verified();
+            *present = piece.verified();
             stats.reused_bytes += u64::from(piece.progress());
             pieces.push(Some(piece));
         }
@@ -167,18 +244,16 @@ impl<'a> V1<'a> {
                 ));
             }
             let mut session = session::Session::new(Picker::new(pieces), &mut have, &mut stats);
-            disk::run(*self, &clock, peers, &mut session, &mut storage, &mut bytes)?;
+            disk::run(*self, &clock, peers, &mut session, &mut storage, buffer)?;
         }
         clock.check()?;
-        storage.finish()?;
+        if peers.is_empty() && matches!(buffer, Buffer::Disk(_)) {
+            // Windows cannot flush read-only handles. No writes were possible.
+            storage.validate_complete()?;
+        } else {
+            storage.finish()?;
+        }
         clock.check()?;
-        Ok(SwarmResult {
-            verified: Verified {
-                meta: *self,
-                bytes,
-                have,
-            },
-            stats,
-        })
+        Ok((have, stats))
     }
 }

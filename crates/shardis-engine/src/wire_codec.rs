@@ -140,20 +140,27 @@ pub(super) fn have(index: u32) -> Vec<u8> {
 impl Connection {
     pub(super) fn connect(addr: SocketAddr, meta: &V1<'_>) -> io::Result<Self> {
         local(addr)?;
-        Self::open(TcpStream::connect_timeout(&addr, IDLE)?, meta, true)
+        Self::open(
+            TcpStream::connect_timeout(&addr, IDLE)?,
+            meta,
+            true,
+            TRANSFER_LIMIT,
+        )
     }
 
-    pub(super) fn accept(stream: TcpStream, meta: &V1<'_>) -> io::Result<Self> {
-        Self::open(stream, meta, false)
+    pub(super) fn accept(stream: TcpStream, meta: &V1<'_>, limit: Duration) -> io::Result<Self> {
+        Self::open(stream, meta, false, limit)
     }
 
-    fn open(socket: TcpStream, meta: &V1<'_>, outgoing: bool) -> io::Result<Self> {
+    fn open(socket: TcpStream, meta: &V1<'_>, outgoing: bool, limit: Duration) -> io::Result<Self> {
         local(socket.local_addr()?)?;
         local(socket.peer_addr()?)?;
         socket.set_nodelay(true)?;
         let mut peer = Self {
             socket,
-            deadline: Instant::now() + TRANSFER_LIMIT,
+            deadline: Instant::now()
+                .checked_add(limit)
+                .ok_or_else(|| invalid("invalid connection deadline"))?,
             first: true,
             choked: true,
             have: vec![false; meta.hashes.len()],
