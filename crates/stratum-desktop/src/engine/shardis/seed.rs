@@ -124,6 +124,7 @@ pub(super) fn serve(
             Ok(())
         })();
 
+        state.stop.store(true, Ordering::Release);
         // Interrupt *all* socket waits before joining the first worker, also
         // on listener or thread creation errors. No callback outlives serve.
         for upload in &active {

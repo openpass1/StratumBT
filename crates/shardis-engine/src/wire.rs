@@ -288,6 +288,7 @@ impl Verified<'_> {
             codec::TRANSFER_LIMIT,
             Scope::Loopback,
             None,
+            None,
         )?;
         self.meta.serve(
             peer,

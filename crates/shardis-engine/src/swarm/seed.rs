@@ -1,7 +1,12 @@
 //! A disk seed owns no handles. A successful check authorizes advertising
 //! a piece, but each new copy must be verified before sending any block.
 
-use std::{io, net::TcpStream, time::Duration};
+use std::{
+    io,
+    net::TcpStream,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use super::{FileIo, Layout, Part, Storage, V1, invalid};
 use crate::{
@@ -34,6 +39,7 @@ pub struct DiskVerified<'a> {
     pub(super) scope: Scope,
     pub(super) peer_id: Option<[u8; 20]>,
     pub(super) upload_timeout: Duration,
+    pub(super) upload_stop: Option<Arc<AtomicBool>>,
 }
 
 impl DiskVerified<'_> {
@@ -54,6 +60,13 @@ impl DiskVerified<'_> {
         }
         self.upload_timeout = timeout;
         Ok(self)
+    }
+
+    /// Interrupt network waits, including idle peers and partial handshakes.
+    /// The caller still controls cancellation of disk and budget callbacks.
+    pub fn with_upload_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.upload_stop = Some(stop);
+        self
     }
 
     /// Availability at the last full check. The underlying files may change.
@@ -157,6 +170,7 @@ impl DiskVerified<'_> {
             self.upload_timeout,
             self.scope,
             self.peer_id,
+            self.upload_stop.clone(),
         )?;
         self.meta.serve(peer, &self.have, observe, |peer, block| {
             if cached != Some(block.index) {
@@ -205,6 +219,46 @@ mod tests {
         bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
         bytes.extend_from_slice(b"ee");
         TorrentFile::parse(&bytes)
+    }
+
+    #[test]
+    fn upload_stop_wakes_partial_handshake_and_idle_connection_without_peer_close() -> io::Result<()>
+    {
+        use std::{sync::atomic::Ordering, thread, time::Instant};
+        let torrent = fixture()?;
+        let meta = torrent.info.torrent()?;
+        let layout = Layout::new(&torrent.info, &[(0, 3)], &[])?;
+        let disk = Disk(Some(b"abc"));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        for idle in [false, true] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let seed = meta
+                .check_storage(&layout, &disk, &SwarmOptions::default(), |_| {})?
+                .verified
+                .with_upload_stop(stop.clone());
+            let mut peer =
+                TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(2))?;
+            peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let (socket, _) = listener.accept()?;
+            thread::scope(|scope| -> io::Result<()> {
+                let server = scope.spawn(|| seed.serve_storage(socket, &layout, &disk, |_| Ok(())));
+                let hello = codec::Geometry::from(&meta).handshake(Some([42; 20]))?;
+                if idle {
+                    peer.write_all(&hello)?;
+                    peer.read_exact(&mut [0; 68])?;
+                } else {
+                    peer.write_all(&hello[..3])?;
+                }
+                thread::sleep(Duration::from_millis(100));
+                let start = Instant::now();
+                stop.store(true, Ordering::Release);
+                let error = server.join().unwrap().unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
+                assert!(start.elapsed() < Duration::from_secs(2));
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

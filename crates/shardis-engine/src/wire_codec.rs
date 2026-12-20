@@ -4,6 +4,10 @@
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -31,8 +35,76 @@ pub(super) enum Event<'a> {
     Closed,
 }
 
+// Cancelling a blocking recv by shutting down a duplicate socket does not
+// reliably wake an in-progress Winsock operation. In the desktop seeder use
+// nonblocking I/O and check the signal even in an incomplete handshake.
+struct Interruptible {
+    stream: mio::net::TcpStream,
+    poll: mio::Poll,
+    events: mio::Events,
+    interest: mio::Interest,
+    stop: Arc<AtomicBool>,
+}
+
+impl Interruptible {
+    fn new(socket: TcpStream, stop: Arc<AtomicBool>) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        let mut stream = mio::net::TcpStream::from_std(socket);
+        let poll = mio::Poll::new()?;
+        poll.registry()
+            .register(&mut stream, mio::Token(0), mio::Interest::READABLE)?;
+        Ok(Self {
+            stream,
+            poll,
+            events: mio::Events::with_capacity(2),
+            interest: mio::Interest::READABLE,
+            stop,
+        })
+    }
+
+    fn perform(
+        &mut self,
+        timeout: Duration,
+        interest: mio::Interest,
+        mut op: impl FnMut(&mut mio::net::TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let start = Instant::now();
+        loop {
+            // read_exact/write_all retry Interrupted, so use ConnectionAborted.
+            if self.stop.load(Ordering::Acquire) {
+                return Err(ErrorKind::ConnectionAborted.into());
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match op(&mut self.stream) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+            // Windows rearms all registered interests on WouldBlock.
+            // A writable socket must not wake a reader waiting for data.
+            if self.interest != interest {
+                self.poll
+                    .registry()
+                    .reregister(&mut self.stream, mio::Token(0), interest)?;
+                self.interest = interest;
+            }
+            self.poll.poll(
+                &mut self.events,
+                Some(remaining.min(Duration::from_millis(100))),
+            )?;
+        }
+    }
+}
+
+enum Socket {
+    Timed(TcpStream),
+    Cancellable(Interruptible),
+}
+
 pub(super) struct Connection {
-    socket: TcpStream,
+    socket: Socket,
     deadline: Instant,
     frame_idle: Duration,
     first: bool,
@@ -180,6 +252,7 @@ impl Connection {
             TRANSFER_LIMIT,
             Scope::Loopback,
             None,
+            None,
         )
     }
 
@@ -189,8 +262,9 @@ impl Connection {
         limit: Duration,
         scope: Scope,
         peer_id: Option<[u8; 20]>,
+        stop: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        Self::open(stream, meta, false, limit, scope, peer_id)
+        Self::open(stream, meta, false, limit, scope, peer_id, stop)
     }
 
     fn open(
@@ -200,9 +274,14 @@ impl Connection {
         limit: Duration,
         scope: Scope,
         peer_id: Option<[u8; 20]>,
+        stop: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
         endpoints(scope, socket.local_addr()?, socket.peer_addr()?)?;
         socket.set_nodelay(true)?;
+        let socket = match stop {
+            None => Socket::Timed(socket),
+            Some(stop) => Socket::Cancellable(Interruptible::new(socket, stop)?),
+        };
         let mut peer = Self {
             socket,
             deadline: Instant::now()
@@ -293,9 +372,7 @@ impl Connection {
     fn frame_len(&mut self) -> io::Result<Option<usize>> {
         let mut header = [0; 4];
         loop {
-            self.socket
-                .set_read_timeout(Some(self.remaining(self.frame_idle)?))?;
-            match self.socket.read(&mut header) {
+            match self.read_with_idle(&mut header, self.frame_idle) {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
                     self.read_exact(&mut header[n..])?;
@@ -304,6 +381,17 @@ impl Connection {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    fn read_with_idle(&mut self, buf: &mut [u8], idle: Duration) -> io::Result<usize> {
+        let timeout = self.remaining(idle)?;
+        match &mut self.socket {
+            Socket::Timed(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.read(buf)
+            }
+            Socket::Cancellable(c) => c.perform(timeout, mio::Interest::READABLE, |s| s.read(buf)),
         }
     }
 
@@ -321,19 +409,27 @@ impl Connection {
 
 impl Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining(IDLE)?))?;
-        self.socket.read(buf)
+        self.read_with_idle(buf, IDLE)
     }
 }
 
 impl Write for Connection {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining(IDLE)?))?;
-        self.socket.write(buf)
+        let timeout = self.remaining(IDLE)?;
+        match &mut self.socket {
+            Socket::Timed(stream) => {
+                stream.set_write_timeout(Some(timeout))?;
+                stream.write(buf)
+            }
+            Socket::Cancellable(c) => c.perform(timeout, mio::Interest::WRITABLE, |s| s.write(buf)),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
+        match &mut self.socket {
+            Socket::Timed(s) => s.flush(),
+            Socket::Cancellable(c) => c.stream.flush(),
+        }
     }
 }
 

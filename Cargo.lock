@@ -5464,6 +5464,7 @@ name = "shardis-engine"
 version = "0.2.0-alpha.6"
 dependencies = [
  "data-encoding",
+ "mio",
  "percent-encoding",
  "reqwest",
  "ring",

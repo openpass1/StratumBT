@@ -224,10 +224,19 @@ impl Task {
     }
     pub async fn stop(&self) -> Result<()> {
         self.cancel();
-        let join = self.join.lock().unwrap().take();
-        if let Some(join) = join {
-            tokio::task::spawn_blocking(move || join.join())
-                .await?
+        // Keep ownership across await. Cancelling stop must never detach
+        // a worker that can still read or write the task's files.
+        while self
+            .join
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if let Some(join) = self.join.lock().unwrap().take() {
+            join.join()
                 .map_err(|_| anyhow::anyhow!("Поток Shardis аварийно завершился"))?;
         }
         Ok(())
@@ -342,7 +351,8 @@ fn run(
         }
         let verified = result
             .verified
-            .with_upload_timeout(Duration::from_secs(86400))?;
+            .with_upload_timeout(Duration::from_secs(86400))?
+            .with_upload_stop(state.stop.clone());
         seed::serve(&listener, scope, verified, layout, disk, state)
     })
 }

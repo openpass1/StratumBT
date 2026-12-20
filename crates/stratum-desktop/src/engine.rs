@@ -913,7 +913,9 @@ mod tests {
         let preview = crate::metainfo::preview(bytes, vec![], None)?;
         let plan = engine.plan(&preview, &target, vec![0], false)?;
         engine.commit(&preview, plan).await?;
-        tokio::time::timeout(Duration::from_secs(8), wait_for_seed(&mut engine)).await??;
+        tokio::time::timeout(Duration::from_secs(8), wait_for_seed(&mut engine))
+            .await
+            .context("offline verification timed out")??;
         assert_available(&path)?;
         let addr = listen_addr(&engine);
         // Keep a second connection in a partial handshake. It must not be
@@ -942,7 +944,8 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
+        .await
+        .context("seeder did not finish shutting down after local read failure")??;
         assert!(engine.active.is_empty());
         assert_available(&path)?;
         assert_eq!(fs::read(path)?, b"bad");
