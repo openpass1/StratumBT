@@ -45,6 +45,7 @@ jobs:
       - run: cargo +stable run --locked --example queue_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example discovery_demo
+      - run: cargo +stable run --locked --release -p shardis-engine --example discovery_demo -- --large
       - uses: actions/upload-artifact@v6
         with:
           name: Shardis-Discovery-Lab-Windows-x64
