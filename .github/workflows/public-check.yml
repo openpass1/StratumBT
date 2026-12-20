@@ -2,15 +2,12 @@ name: Public Debian interoperability
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feat/shardis-public]
 
 permissions:
   contents: read
 
 jobs:
   debian:
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[debian-live]')
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
