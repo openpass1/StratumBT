@@ -4,14 +4,16 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+mod timer;
 use super::Monitor;
+use timer::{Clock, Deadline};
 
 /// Share one queue among the downloads that draw from one rate limit.
 /// An application still checks and charges its budget in try_reserve_request.
 #[derive(Default)]
-pub struct RequestQueue(Arc<Mutex<()>>);
+pub struct RequestQueue(Arc<Mutex<Clock>>);
 
-type Acquisition = Pin<Box<dyn Future<Output = OwnedMutexGuard<()>> + Send>>;
+type Acquisition = Pin<Box<dyn Future<Output = OwnedMutexGuard<Clock>> + Send>>;
 
 /// One turn per peer group, independent of its number of open connections.
 /// Dropping either the acquisition or the guard hands off to the next job.
@@ -21,8 +23,8 @@ pub(crate) enum Turn {
     Idle,
     Queued(Acquisition),
     Head {
-        _guard: OwnedMutexGuard<()>,
-        deadline: Instant,
+        clock: OwnedMutexGuard<Clock>,
+        deadline: Deadline,
     },
 }
 
@@ -39,7 +41,7 @@ impl Turn {
             Self::Queued(_) => monitor.request_schedule().is_none(),
             Self::Head { deadline, .. } => monitor
                 .request_schedule()
-                .is_none_or(|(_, current)| current != *deadline || current <= Instant::now()),
+                .is_none_or(|(_, current)| current != deadline.at || current <= Instant::now()),
         }
     }
 
@@ -53,8 +55,8 @@ impl Turn {
             Self::Idle => match queue.0.clone().try_lock_owned() {
                 Ok(guard) => {
                     *self = Self::Head {
-                        _guard: guard,
-                        deadline,
+                        clock: guard,
+                        deadline: Deadline::new(deadline),
                     }
                 }
                 Err(_) => {
@@ -65,7 +67,7 @@ impl Turn {
             Self::Queued(_) => return false,
             Self::Head {
                 deadline: until, ..
-            } => *until = deadline,
+            } => until.reset(deadline),
         }
         // The rate may change between observation and the atomic charge.
         if Instant::now() < deadline {
@@ -81,7 +83,7 @@ impl Turn {
             && updated > Instant::now()
             && let Self::Head { deadline, .. } = self
         {
-            *deadline = updated;
+            deadline.reset(updated);
         } else {
             *self = Self::Idle;
         }
@@ -96,13 +98,11 @@ impl Turn {
                 // the current rate and remaining demand before sending.
                 let guard = acquiring.await;
                 *self = Self::Head {
-                    _guard: guard,
-                    deadline: Instant::now(),
+                    clock: guard,
+                    deadline: Deadline::new(Instant::now()),
                 };
             }
-            Self::Head { deadline, .. } => {
-                tokio::time::sleep_until((*deadline).into()).await;
-            }
+            Self::Head { clock, deadline } => deadline.wait(clock).await,
         }
     }
 }

@@ -446,7 +446,16 @@ impl State {
                 up.waiters.push_back(wake.clone());
                 wake
             });
-            (up, _) = wake.wait_timeout(up, delay.min(POLL)).unwrap();
+            if turn && delay <= POLL {
+                // Only the registered front worker can sleep through this
+                // interval. Keep the queue unlocked, then recheck Stop,
+                // seeding permission and the current rate before charging.
+                drop(up);
+                thread::sleep(delay);
+                up = self.limits.up.lock().unwrap();
+            } else {
+                (up, _) = wake.wait_timeout(up, delay.min(POLL)).unwrap();
+            }
         }
     }
     pub fn sent(&self, addr: SocketAddr, bytes: u32) {

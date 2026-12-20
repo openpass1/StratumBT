@@ -203,3 +203,88 @@ fn forty_backlogged_senders_share_one_megabit() {
         waits.last().unwrap()
     );
 }
+
+/// Compare short waits at both automatic rates and a 100 Mbps cap. Measure grants
+/// under the shared budget lock so socket and disk delays stay out of scope.
+#[test]
+#[ignore = "measure short upload intervals for five backlogged senders"]
+fn measure_upload_pacing() {
+    use std::sync::Barrier;
+
+    const SENDERS: usize = 5;
+    const BLOCKS: usize = 64;
+    assert_eq!(BLOCK_SIZE, 16 * 1024);
+    for mbps in [10, 50, 100] {
+        let rate = mbps * 125_000;
+        let limits = Arc::new(Limits::default());
+        limits.set(None, NonZeroU32::new(rate));
+        limits.record_reservations();
+        let start = Arc::new(Barrier::new(SENDERS));
+        let states: Vec<_> = (0..SENDERS)
+            .map(|_| {
+                Arc::new(State::new(
+                    Scope::Loopback,
+                    limits.clone(),
+                    BLOCKS as u64 * u64::from(BLOCK_SIZE),
+                ))
+            })
+            .collect();
+        let workers: Vec<_> = states
+            .iter()
+            .map(|state| {
+                let state = state.clone();
+                let start = start.clone();
+                thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..BLOCKS {
+                        state.reserve(BLOCK_SIZE).unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        // Allow coarse clocks and busy CI hosts. Only a stuck run times out.
+        let end = Instant::now() + Duration::from_secs(60);
+        while workers.iter().any(|w| !w.is_finished()) {
+            if Instant::now() >= end {
+                for state in &states {
+                    state.stop.store(true, Ordering::Release);
+                }
+                panic!("upload workers stalled at {mbps} Mbps");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(limits.up.lock().unwrap().waiters.is_empty());
+        let [_, grants] = limits.take_reservations();
+        assert_eq!(grants.len(), SENDERS * BLOCKS);
+        assert!(grants.iter().all(|&(_, bytes)| bytes == BLOCK_SIZE));
+
+        // Each of these exact periods is an integer number of nanoseconds.
+        let period = Duration::from_nanos(u64::from(BLOCK_SIZE) * 1_000_000_000 / u64::from(rate));
+        let mut gaps = Vec::with_capacity(grants.len() - 1);
+        for (i, pair) in grants.windows(2).enumerate() {
+            let gap = pair[1].0 - pair[0].0;
+            assert!(
+                pair[1].0 >= pair[0].0 + period,
+                "cap={mbps} Mbps gap[{i}]={gap:?} minimum={period:?}"
+            );
+            gaps.push(gap);
+        }
+        // The first grant is immediate. Count one block per measured gap.
+        let elapsed = grants.last().unwrap().0 - grants[0].0;
+        let measured =
+            gaps.len() as f64 * f64::from(BLOCK_SIZE) / elapsed.as_secs_f64() / 125_000.0;
+        gaps.sort_unstable();
+        let p50 = gaps[gaps.len() / 2];
+        let p95 = gaps[(95 * gaps.len()).div_ceil(100) - 1];
+        println!(
+            "upload {SENDERS}x{BLOCKS} cap={mbps} Mbps grant_rate={measured:.2} Mbps gap_us min/p50/p95={}/{}/{}",
+            gaps[0].as_micros(),
+            p50.as_micros(),
+            p95.as_micros()
+        );
+    }
+}

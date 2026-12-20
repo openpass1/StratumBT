@@ -47,8 +47,8 @@ jobs:
       - name: Exercise five TCP seeds and 40 competing upload workers
         run: |
           cargo +stable test --locked -p shardis --lib -- --include-ignored --nocapture five_sustained_uploads forty_backlogged_senders
-      - name: Measure one and five downloads with immediate local peers
-        run: cargo +stable test --locked -p shardis --lib measure_inbound_pacing -- --ignored --nocapture
+      - name: Measure download and upload pacing with short intervals
+        run: cargo +stable test --locked -p shardis --lib -- --ignored --nocapture --test-threads=1 measure_inbound_pacing measure_upload_pacing
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo
