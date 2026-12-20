@@ -49,6 +49,9 @@ jobs:
           cargo +stable test --locked -p shardis --lib -- --include-ignored --nocapture five_sustained_uploads forty_backlogged_senders
       - name: Measure download and upload pacing with short intervals
         run: cargo +stable test --locked -p shardis --lib -- --ignored --nocapture --test-threads=1 measure_inbound_pacing measure_upload_pacing
+      - name: Measure rate changes and Stop with no window and a minimized window
+        shell: pwsh
+        run: ./.github/scripts/measure-limits.ps1
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo

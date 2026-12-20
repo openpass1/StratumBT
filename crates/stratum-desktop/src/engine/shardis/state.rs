@@ -1,5 +1,9 @@
 //! Volatile transfer data. Only the scheduler commits verified progress.
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
+mod changes;
+#[cfg(test)]
 mod fair_tests;
 
 use anyhow::{Result, bail};
@@ -24,38 +28,68 @@ use super::{Peer, Phase, Snapshot};
 use crate::{engine::Sources, swarm::Totals};
 use shardis_engine::pieces::{BLOCK_SIZE, Block};
 
-/// All jobs draw from the same clock. A block can start when its predecessor's
-/// budget has elapsed. Empty time never accumulates into a burst allowance.
+// Work still owed for the last block. One nanosecond at R bytes/s
+// pays R units. Carry the exact balance through any number of rate
+// changes, rounding only the deadline used for sleeping.
+struct Debt {
+    since: Instant,
+    units: u128,
+}
+
+const UNITS_PER_BYTE: u128 = 1_000_000_000;
+
+/// All jobs draw from the same clock. Idle time cannot buy a burst.
 #[derive(Default)]
 struct Budget {
     rate: Option<NonZeroU32>,
-    deadline: Option<Instant>,
+    debt: Option<Debt>,
     #[cfg(test)]
     trace: Option<Vec<(Instant, u32)>>,
 }
 
 impl Budget {
-    fn set(&mut self, rate: Option<NonZeroU32>) {
-        if self.rate != rate {
-            self.rate = rate;
-            self.deadline = None;
+    fn set(&mut self, rate: Option<NonZeroU32>, now: Instant) {
+        if self.rate == rate {
+            return;
         }
+        self.debt = match (self.debt.take(), self.rate, rate) {
+            (Some(debt), Some(old), Some(_)) => {
+                let elapsed = now.saturating_duration_since(debt.since);
+                let paid = elapsed.as_nanos() * u128::from(old.get());
+                let units = debt.units.saturating_sub(paid);
+                (units > 0).then_some(Debt { since: now, units })
+            }
+            // Turning the limit off explicitly discards the waiting time.
+            _ => None,
+        };
+        self.rate = rate;
     }
+
+    fn deadline(&self) -> Option<Instant> {
+        let debt = self.debt.as_ref()?;
+        // At most u32::MAX bytes at 1 byte/s fit in u64 nanoseconds.
+        let nanos = debt.units.div_ceil(u128::from(self.rate?.get()));
+        Some(debt.since + Duration::from_nanos(nanos as u64))
+    }
+
     fn wait(&self) -> Duration {
-        self.deadline.map_or(Duration::ZERO, |t| {
+        self.deadline().map_or(Duration::ZERO, |t| {
             t.saturating_duration_since(Instant::now())
         })
     }
+
+    // The caller checks wait() under the same lock before charging a block.
     fn charge(&mut self, size: u32) {
-        if let Some(rate) = self.rate {
+        if self.rate.is_some() {
             let now = Instant::now();
             #[cfg(test)]
             if let Some(trace) = &mut self.trace {
                 trace.push((now, size));
             }
-            let start = self.deadline.unwrap_or(now).max(now);
-            self.deadline =
-                Some(start + Duration::from_secs_f64(f64::from(size) / f64::from(rate.get())));
+            self.debt = Some(Debt {
+                since: now,
+                units: u128::from(size) * UNITS_PER_BYTE,
+            });
         }
     }
 }
@@ -70,6 +104,13 @@ struct UploadQueue {
 }
 
 impl UploadQueue {
+    fn set_rate(&mut self, rate: Option<NonZeroU32>, now: Instant) {
+        if self.budget.rate != rate {
+            self.budget.set(rate, now);
+            self.wake_front();
+        }
+    }
+
     fn wake_front(&self) {
         if let Some(next) = self.waiters.front() {
             next.notify_one();
@@ -94,12 +135,8 @@ pub(super) struct Limits {
 }
 impl Limits {
     pub fn set(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
-        self.down.lock().unwrap().set(down);
-        let mut uploads = self.up.lock().unwrap();
-        if uploads.budget.rate != up {
-            uploads.budget.set(up);
-            uploads.wake_front();
-        }
+        self.down.lock().unwrap().set(down, Instant::now());
+        self.up.lock().unwrap().set_rate(up, Instant::now());
     }
 }
 
@@ -537,7 +574,7 @@ impl Monitor for State {
         budget.rate?;
         Some((
             &self.limits.turns,
-            budget.deadline.unwrap_or_else(Instant::now),
+            budget.deadline().unwrap_or_else(Instant::now),
         ))
     }
     fn try_reserve_request(&self, bytes: u32) -> bool {

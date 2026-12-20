@@ -16,8 +16,8 @@ fn check(test: impl FnOnce(Arc<Limits>) + Send + 'static) {
     let runner = thread::spawn(move || {
         let limits = Arc::new(Limits::default());
         limits.set(None, NonZeroU32::new(1));
+        limits.up.lock().unwrap().budget.charge(60);
         limits.record_reservations();
-        limits.up.lock().unwrap().budget.deadline = Some(Instant::now() + Duration::from_secs(60));
         test(limits.clone());
         assert!(limits.up.lock().unwrap().waiters.is_empty());
     });
@@ -59,7 +59,7 @@ impl Pending {
             let mut up = self.state.limits.up.lock().unwrap();
             // Each granted block costs at least a minute at this rate.
             // Wake all in reverse order to exercise the FIFO predicate.
-            up.budget.deadline = None;
+            up.budget.debt = None;
             for waiter in up.waiters.iter().rev() {
                 waiter.notify_one();
             }
@@ -127,16 +127,18 @@ fn waiting_for_seed_permission_yields_to_other_torrents() {
 #[test]
 fn raising_then_removing_the_limit_wakes_existing_waiters() {
     check(|limits| {
-        let a = enqueue(&limits, 101);
+        let a = enqueue(&limits, BLOCK_SIZE);
         let b = enqueue(&limits, 102);
         let c = enqueue(&limits, 103);
-        limits.set(None, NonZeroU32::new(2));
+        // Charge 60 bytes at 1 byte/s, then reprice the balance. The first
+        // worker should wake well before the original 60-second deadline.
+        limits.set(None, NonZeroU32::new(600));
         a.worker.join().unwrap().unwrap();
         wait_for_queue(&limits, 2);
         limits.set(None, None);
         b.worker.join().unwrap().unwrap();
         c.worker.join().unwrap().unwrap();
-        assert_eq!(charged(&limits), [101]);
+        assert_eq!(charged(&limits), [BLOCK_SIZE]);
     });
 }
 
