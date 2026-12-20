@@ -1,5 +1,7 @@
-//! Optional inbound pacing measurement. All loopback seeds answer immediately.
+//! Loopback fixtures for inbound pacing, slot changes and reconnection.
+mod progress_gap;
 mod slow;
+mod switching;
 use std::{
     fs,
     net::Ipv4Addr,
@@ -40,9 +42,20 @@ struct Job {
 
 async fn add(engine: &mut Engine, folder: &Path, id: usize) -> Result<Job> {
     let name = format!("inbound-{id}.bin");
+    let info = format!("6:lengthi{SIZE}e4:name{}:{name}", name.len());
+    add_files(engine, folder, id, info, vec![0], folder.join(name)).await
+}
+
+async fn add_files(
+    engine: &mut Engine,
+    folder: &Path,
+    id: usize,
+    info: String,
+    selected: Vec<u32>,
+    path: PathBuf,
+) -> Result<Job> {
     let mut raw = format!(
-        "d4:infod6:lengthi{SIZE}e4:name{}:{name}12:piece lengthi{BLOCK}e6:pieces{}:",
-        name.len(),
+        "d4:infod{info}12:piece lengthi{BLOCK}e6:pieces{}:",
         PIECES * 20,
     )
     .into_bytes();
@@ -57,11 +70,11 @@ async fn add(engine: &mut Engine, folder: &Path, id: usize) -> Result<Job> {
     let hash = TorrentFile::parse(&raw)?.hash;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let preview = metainfo::preview(raw, vec![listener.local_addr()?], None)?;
-    engine.add(&preview, folder, vec![0]).await?;
+    engine.add(&preview, folder, selected).await?;
     Ok(Job {
         id,
         hash,
-        path: folder.join(name),
+        path,
         data,
         listener,
     })
@@ -78,26 +91,23 @@ struct Served {
 }
 
 async fn offer(job: &Job) -> Result<TcpStream> {
+    offer_map(job, &[0xff; PIECES / 8]).await
+}
+
+async fn offer_map(job: &Job, map: &[u8; PIECES / 8]) -> Result<TcpStream> {
     let (mut peer, _) = job.listener.accept().await?;
     peer.set_nodelay(true)?;
     handshake(&mut peer, job.hash, 11 + job.id as u8).await?;
     assert_eq!(frame(&mut peer).await?, [2]);
     peer.write_u32(1 + PIECES as u32 / 8).await?;
     peer.write_u8(5).await?;
-    peer.write_all(&[0xff; PIECES / 8]).await?;
+    peer.write_all(map).await?;
     Ok(peer)
 }
 
-async fn serve(job: Job, ready: Arc<Barrier>) -> Result<Served> {
-    let mut peer = offer(&job).await?;
-    drop(job.listener);
-    let mut sent = [false; PIECES];
-    let mut requests = Vec::with_capacity(PIECES);
-    ready.wait().await;
-    let unchoked = Instant::now();
-    peer.write_all(&[0, 0, 0, 1, 1]).await?;
-    while requests.len() < PIECES {
-        let message = frame(&mut peer).await?;
+async fn next_request(peer: &mut TcpStream, requests: &mut Vec<Instant>) -> Result<usize> {
+    loop {
+        let message = frame(peer).await?;
         if matches!(message.as_slice(), [4, _, _, _, _]) {
             continue;
         }
@@ -105,11 +115,48 @@ async fn serve(job: Job, ready: Arc<Barrier>) -> Result<Served> {
         ensure!(message.len() == 13 && message[0] == 6, "expected REQUEST");
         let index = u32::from_be_bytes(message[1..5].try_into()?);
         assert_eq!(message, request(index, BLOCK));
-        let i = index as usize;
-        ensure!(i < PIECES && !sent[i], "duplicate or invalid piece");
-        sent[i] = true;
-        send_piece(&mut peer, index, &job.data[i * BLOCK..(i + 1) * BLOCK]).await?;
+        return Ok(index as usize);
     }
+}
+
+async fn answer(
+    peer: &mut TcpStream,
+    data: &[u8],
+    range: std::ops::Range<usize>,
+    requests: &mut Vec<Instant>,
+    delay: Duration,
+) -> Result<()> {
+    let mut sent = [false; PIECES];
+    for _ in 0..range.len() {
+        let i = next_request(peer, requests).await?;
+        ensure!(
+            range.contains(&i) && !sent[i],
+            "duplicate or unexpected piece {i}"
+        );
+        sent[i] = true;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        send_piece(peer, i as u32, &data[i * BLOCK..(i + 1) * BLOCK]).await?;
+    }
+    Ok(())
+}
+
+async fn serve(job: Job, ready: Arc<Barrier>) -> Result<Served> {
+    let mut peer = offer(&job).await?;
+    drop(job.listener);
+    let mut requests = Vec::with_capacity(PIECES);
+    ready.wait().await;
+    let unchoked = Instant::now();
+    peer.write_all(&[0, 0, 0, 1, 1]).await?;
+    answer(
+        &mut peer,
+        &job.data,
+        0..PIECES,
+        &mut requests,
+        Duration::ZERO,
+    )
+    .await?;
     Ok(Served {
         id: job.id,
         path: job.path,
@@ -132,7 +179,6 @@ fn summary(times: &[Instant]) -> String {
 
 fn measure(kib: u32, grants: &[(Instant, u32)], done: &[Served]) -> Result<()> {
     let n = done.len();
-    assert_eq!(grants.len(), n * PIECES);
     let mut wire = Vec::with_capacity(grants.len());
     let mut longest = vec![Duration::ZERO; n];
     for peer in done {
@@ -145,6 +191,7 @@ fn measure(kib: u32, grants: &[(Instant, u32)], done: &[Served]) -> Result<()> {
         }
     }
     wire.sort_unstable();
+    assert_eq!(grants.len(), wire.len());
     let mut first = vec![0usize; n];
     for &(_, id) in wire.iter().take(100) {
         first[id] += 1;
@@ -210,6 +257,7 @@ async fn exercise(engine: &mut Engine, folder: &Path, jobs: usize, kib: u32) -> 
     }
     let [down, up] = limits.take_reservations();
     assert!(up.is_empty());
+    assert_eq!(down.len(), jobs * PIECES);
     measure(kib, &down, &done)?;
     for job in done {
         ensure!(

@@ -70,12 +70,18 @@ impl Target<'_> {
         if *present {
             return Ok(());
         }
+        // The layout visits selected spans in increasing file order.
+        let mut files = 0..0;
         let bytes = layout.selected(
             meta.piece_offset(index),
             meta.piece_len(index)?,
             |id, size| {
                 if valid {
                     progress.file_progress[id] += size;
+                    if files.is_empty() {
+                        files.start = id;
+                    }
+                    files.end = id + 1;
                 }
             },
         )?;
@@ -87,6 +93,7 @@ impl Target<'_> {
             progress.verified_bytes += u64::from(bytes);
             progress.verified_piece_bytes += u64::from(meta.piece_len(index)?);
         }
+        progress.change = (valid && !progress.checking).then_some((index, files));
         report(progress);
         // Only a successful full-piece hash may publish availability.
         // The !present guard above keeps this append-only log bounded by
@@ -103,6 +110,7 @@ impl Target<'_> {
         } = self
         {
             progress.checking = false;
+            progress.change = None;
             report(progress);
         }
     }

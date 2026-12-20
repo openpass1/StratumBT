@@ -347,26 +347,27 @@ fn run(
                 }
             })?;
         let mut checking = true;
-        let mut published = None::<Instant>;
+        let mut scan_update = None::<Instant>;
         transfer.download(&[], |p| {
             let checked = checking && !p.checking;
             let done = p.selected_bytes == p.verified_bytes;
-            if !p.checking {
+            if p.checking {
+                if scan_update.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
+                    state.progress(p);
+                    scan_update = Some(Instant::now());
+                }
+            } else {
                 // Pause payload reservations before the final HAVE becomes
                 // visible. Existing connections survive the phase change.
                 if done {
                     state.await_seed_permission();
                 }
+                // Commit every verified piece before announcing it. Only
+                // the initial scan has a guaranteed final snapshot to flush.
+                state.progress(p);
                 state
                     .left
                     .store(length - p.verified_piece_bytes, Ordering::Release);
-            }
-            if checked
-                || done
-                || published.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
-            {
-                state.progress(p);
-                published = Some(Instant::now());
             }
             if checked && !done {
                 // Hold the checked state on the same thread, acquiring

@@ -113,6 +113,10 @@ pub struct Progress {
     pub verified_bytes: u64,
     /// Full piece lengths, including the unselected part of boundary pieces.
     pub verified_piece_bytes: u64,
+    /// For each newly verified piece after the initial scan, its index and
+    /// the range of file slots to refresh. Intermediate skipped slots inside
+    /// this range stay zero. None for scan updates and the final scan snapshot.
+    pub change: Option<(u32, std::ops::Range<usize>)>,
     pub file_progress: Vec<u64>,
     pub have: Vec<bool>,
 }

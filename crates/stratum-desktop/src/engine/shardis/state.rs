@@ -351,14 +351,18 @@ impl State {
     }
     pub fn progress(&self, p: &Progress) {
         let mut last = self.latest.lock().unwrap();
-        last.stats.file_progress.clone_from(&p.file_progress);
         last.stats.progress_bytes = p.verified_bytes;
-        last.have.clone_from(&p.have);
-        if !p.checking {
-            self.received
-                .lock()
-                .unwrap()
-                .retain(|&idx, _| !p.have[idx as usize]);
+        if let Some((index, files)) = &p.change {
+            // The scan publishes a complete baseline before any network I/O.
+            // Keep all three views consistent even if the peer disappears
+            // before another piece arrives.
+            last.have[*index as usize] = true;
+            last.stats.file_progress[files.clone()]
+                .copy_from_slice(&p.file_progress[files.clone()]);
+            self.received.lock().unwrap().remove(index);
+        } else {
+            last.stats.file_progress.clone_from(&p.file_progress);
+            last.have.clone_from(&p.have);
         }
     }
     pub fn extend(&self, addrs: &[SocketAddr]) {

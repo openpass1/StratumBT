@@ -29,7 +29,11 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 fn info() -> io::Result<Info> {
-    // Piece 0 spans file 0, virtual padding and a scratch prefix. Piece 1
+    info_with_piece_size(P)
+}
+
+fn info_with_piece_size(size: usize) -> io::Result<Info> {
+    // With size P, piece 0 spans file 0, virtual padding and a scratch prefix. Piece 1
     // is entirely skipped. Piece 2 starts in scratch and finishes in file 3.
     let mut payload = vec![1; 3 * P + 13];
     payload[A..A + 17].fill(0);
@@ -43,15 +47,16 @@ fn info() -> io::Result<Info> {
             "d6:lengthi{}e4:pathl1:bee",
             "d6:lengthi{}e4:pathl1:cee",
             "d6:lengthi0e4:pathl1:dee",
-            "e4:name6:bridge12:piece lengthi{}e6:pieces80:"
+            "e4:name6:bridge12:piece lengthi{}e6:pieces{}:"
         ),
         A,
         P + 31,
         C,
-        P
+        size,
+        20 * payload.len().div_ceil(size)
     )
     .into_bytes();
-    for piece in payload.chunks(P) {
+    for piece in payload.chunks(size) {
         raw.extend_from_slice(&sha1(piece));
     }
     raw.push(b'e');
@@ -186,6 +191,61 @@ fn offline_snapshot_then_resume_preserves_padding_scratch_and_selected_progress(
     assert_eq!(&files[2][..20], &[2; 20]);
     assert_eq!(&files[2][20..20 + P], vec![47; P]);
     assert_eq!(&files[2][20 + P..], &[2; 11]);
+    Ok(())
+}
+
+#[test]
+fn network_changes_reconstruct_the_verified_file_slots_across_gaps() -> io::Result<()> {
+    // At P the scratch file borders pieces 0 and 2. At 4P both scratch
+    // and padding lie between selected slots inside a single piece.
+    for (size, selected, expected) in [
+        (P, SELECTED, vec![(0, 0..1), (2, 3..4)]),
+        (P, &[][..], vec![(0, 0..3), (1, 2..3), (2, 2..4)]),
+        (4 * P, SELECTED, vec![(0, 0..4)]),
+    ] {
+        let info = info_with_piece_size(size)?;
+        let meta = info.torrent()?;
+        let layout = Layout::new(&info, FILES, selected)?;
+        let opts = SwarmOptions::default();
+        let source = Host::seed();
+        let target = Host::partial();
+        let seed = meta
+            .check_storage(&layout, &source, &opts, |p| assert!(p.change.is_none()))?
+            .verified;
+        let mut baseline = None::<Progress>;
+        let mut changes = Vec::new();
+        exchange(
+            |stream| {
+                seed.serve_storage(stream, &layout, &source, |_| Ok(()))
+                    .map(|_| ())
+            },
+            |peer| {
+                meta.download_storage(&[peer], &layout, &target, &opts, |p| {
+                    if p.checking {
+                        assert!(p.change.is_none());
+                    } else if let Some(previous) = &mut baseline {
+                        let (piece, slots) = p.change.clone().expect("verified network piece");
+                        let index = piece as usize;
+                        assert!(!previous.have[index]);
+                        previous.have[index] = true;
+                        previous.file_progress[slots.clone()]
+                            .copy_from_slice(&p.file_progress[slots.clone()]);
+                        assert_eq!(previous.have, p.have);
+                        assert_eq!(previous.file_progress, p.file_progress);
+                        changes.push((piece, slots));
+                    } else {
+                        // The end of the local check supplies the full baseline,
+                        // including the 13-byte tail already present at size P.
+                        assert!(p.change.is_none());
+                        assert_eq!(p.verified_bytes, if size == P { 13 } else { 0 });
+                        baseline = Some(p.clone());
+                    }
+                })
+            },
+        )?;
+        changes.sort_by_key(|(piece, _)| *piece);
+        assert_eq!(changes, expected);
+    }
     Ok(())
 }
 
