@@ -151,6 +151,54 @@ pub fn validate(url: &Url) -> io::Result<()> {
     Ok(())
 }
 
+mod http;
+mod udp;
+
+fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn compact(data: &[u8], v6: bool) -> io::Result<Vec<SocketAddr>> {
+    let size = if v6 { 18 } else { 6 };
+    if !data.len().is_multiple_of(size) || data.len() / size > 2048 {
+        return Err(invalid("invalid compact address list"));
+    }
+    Ok(data
+        .chunks_exact(size)
+        .map(|p| {
+            let ip = if v6 {
+                IpAddr::from(<[u8; 16]>::try_from(&p[..16]).unwrap())
+            } else {
+                IpAddr::from(<[u8; 4]>::try_from(&p[..4]).unwrap())
+            };
+            SocketAddr::new(ip, u16::from_be_bytes([p[size - 2], p[size - 1]]))
+        })
+        .collect())
+}
+
+/// Perform one blocking announce with a deadline. Use from a worker thread.
+/// A tracker cannot direct the lab to remote addresses, even over IPv6.
+pub fn announce(url: &Url, request: &Announce, timeout: Duration) -> io::Result<Reply> {
+    validate(url)?;
+    if request.port == 0
+        || request.num_want > 200
+        || timeout.is_zero()
+        || timeout > Duration::from_secs(120)
+    {
+        return Err(bad_input("invalid announce parameters"));
+    }
+    let mut reply = match url.scheme() {
+        "udp" => udp::announce(url, request, timeout)?,
+        _ => http::announce(url, request, timeout)?,
+    };
+    let mut seen = std::collections::HashSet::new();
+    reply
+        .peers
+        .retain(|p| p.ip().is_loopback() && p.port() != 0 && seen.insert(*p));
+    reply.peers.truncate(usize::from(request.num_want));
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
