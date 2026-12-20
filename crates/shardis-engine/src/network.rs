@@ -1,0 +1,263 @@
+//! Network boundaries shared by discovery, metadata, TCP and peer exchange.
+//! The default is still a self-contained lab. Public mode never falls back
+//! to local addresses, including in the presence of DNS rebinding.
+use std::{
+    fmt, io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    Loopback,
+    Public,
+}
+
+fn denied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "address outside network scope",
+    )
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || a == 0
+        || a >= 224
+        || matches!(
+            (a, b, c),
+            (100, 64..=127, _) | (192, 0, 0) | (192, 88, 99) | (198, 18..=19, _)
+        ))
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    let [a, b, ..] = ip.segments();
+    // Global unicast only. Excludes link-local, IPv4 aliases, NAT64,
+    // 6to4, Teredo, protocol assignments and documentation ranges.
+    (0x2000..=0x3fff).contains(&a)
+        && a != 0x2002
+        && !(a == 0x2001 && (b <= 0x01ff || b == 0x0db8))
+        && !(a == 0x3fff && b < 0x1000)
+}
+
+fn bare(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+impl Scope {
+    pub fn allows(&self, addr: SocketAddr) -> bool {
+        if addr.port() == 0 || matches!(addr,SocketAddr::V6(v) if v.scope_id()!=0) {
+            return false;
+        }
+        match (self, addr.ip()) {
+            (Self::Loopback, ip) => ip.is_loopback(),
+            (Self::Public, IpAddr::V4(ip)) => public_v4(ip),
+            (Self::Public, IpAddr::V6(ip)) => public_v6(ip),
+        }
+    }
+    pub fn check(&self, addr: SocketAddr) -> io::Result<()> {
+        if addr.port() == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.allows(addr).then_some(()).ok_or_else(denied)
+    }
+
+    pub fn validate_host(&self, host: &str, port: u16) -> io::Result<()> {
+        let host = bare(host);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return self.check(SocketAddr::new(ip, port));
+        }
+        let domain = host.trim_end_matches('.').to_ascii_lowercase();
+        let suffix = domain.rsplit('.').next().unwrap_or_default();
+        if *self == Self::Loopback
+            || port == 0
+            || host.len() > 253
+            || host.ends_with("..")
+            || !domain.contains('.')
+            || !suffix.bytes().any(|b| b.is_ascii_alphabetic())
+            || matches!(
+                suffix,
+                "local"
+                    | "localhost"
+                    | "internal"
+                    | "lan"
+                    | "home"
+                    | "arpa"
+                    | "onion"
+                    | "invalid"
+                    | "test"
+                    | "example"
+            )
+            || domain.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    /// Resolve once and connect only to one of the returned addresses.
+    /// The OS resolver can outlast the caller. Bound even abandoned workers.
+    pub fn resolve(&self, host: &str, port: u16, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
+        self.validate_host(host, port)?;
+        let host = bare(host);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        static PENDING: AtomicUsize = AtomicUsize::new(0);
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                PENDING.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        PENDING
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 16).then_some(n + 1)
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "resolver busy"))?;
+        let guard = Slot;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let scope = *self;
+        let name = host.to_owned();
+        thread::Builder::new()
+            .name("shardis-dns".into())
+            .spawn(move || {
+                let _slot = guard;
+                let addresses = (name.as_str(), port).to_socket_addrs().map(|list| {
+                    list.filter(|a| scope.allows(*a))
+                        .take(16)
+                        .collect::<Vec<_>>()
+                });
+                let _ = tx.send(addresses);
+            })?;
+        let addresses = rx
+            .recv_timeout(timeout)
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        if addresses.is_empty() {
+            return Err(denied());
+        }
+        Ok(addresses)
+    }
+}
+
+/// Called by the coordinator. Keep callbacks short and never perform disk I/O.
+pub trait Monitor: Send + Sync {
+    fn peers(&self, _peers: &[Peer]) {}
+    fn downloaded(&self, _bytes: u32) -> Duration {
+        Duration::ZERO
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Peer {
+    pub address: SocketAddr,
+    pub connected: bool,
+    pub seed: bool,
+    pub received: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct Network {
+    pub scope: Scope,
+    pub pex: bool,
+    pub peer_id: Option<[u8; 20]>,
+    pub monitor: Option<Arc<dyn Monitor>>,
+}
+
+impl fmt::Debug for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Network")
+            .field("scope", &self.scope)
+            .field("pex", &self.pex)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_and_lab_scopes_are_disjoint() {
+        for ip in [
+            "127.0.0.1",
+            "127.8.9.4",
+            "::1",
+            "10.0.0.1",
+            "192.168.3.15",
+            "172.16.0.1",
+            "100.64.5.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "198.18.0.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "2002:7f00:1::",
+            "64:ff9b::a00:1",
+            "fc00::1",
+            "2001:db8::1",
+            "3fff::1",
+            "::",
+        ] {
+            let addr = SocketAddr::new(ip.parse().unwrap(), 6881);
+            assert!(!Scope::Public.allows(addr), "{ip}");
+            assert_eq!(Scope::Loopback.allows(addr), addr.ip().is_loopback());
+        }
+        for ip in ["1.1.1.1", "2606:4700:4700::1111"] {
+            let addr = SocketAddr::new(ip.parse().unwrap(), 6881);
+            assert!(Scope::Public.allows(addr));
+            assert!(!Scope::Loopback.allows(addr));
+        }
+    }
+
+    #[test]
+    fn rejects_special_names_before_dns() {
+        for host in [
+            "localhost",
+            "a.local",
+            "test.internal",
+            "192.168.1.1",
+            "[::1]",
+            "127.1",
+            "[::ffff:10.0.0.1]",
+            "bad..com",
+            "foo.com%00",
+            "foo.home.arpa",
+        ] {
+            assert!(Scope::Public.validate_host(host, 443).is_err());
+        }
+        assert!(
+            Scope::Loopback
+                .validate_host("tracker.example.com", 80)
+                .is_err()
+        );
+        assert_eq!(
+            Scope::Loopback
+                .resolve("[::1]", 81, Duration::ZERO)
+                .unwrap(),
+            ["[::1]:81".parse::<SocketAddr>().unwrap()]
+        );
+    }
+}
