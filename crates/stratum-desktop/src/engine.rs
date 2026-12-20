@@ -387,7 +387,17 @@ impl Engine {
         } else {
             None
         };
-        let effects = self.queue.apply(now(), input)?;
+        let at = now();
+        if matches!(input, Input::Tick) {
+            // Collect after potentially slow stops or file checks. Use the same
+            // second for all observations and the idle decision that follows.
+            for (&run, active) in &self.active {
+                if let Running::Shardis(t) = &active.handle {
+                    t.report_activity(&mut self.queue, at, run);
+                }
+            }
+        }
+        let effects = self.queue.apply(at, input)?;
         if changed_folder {
             self.default_ssd = Self::default_ssd(&self.queue);
         }
@@ -469,11 +479,6 @@ impl Engine {
             let Some(active) = self.active.get_mut(&run) else {
                 continue;
             };
-            if let Running::Shardis(t) = &active.handle
-                && t.take_activity()
-            {
-                self.queue.note_activity(now(), run);
-            }
             let Some(entry) = self
                 .queue
                 .entries()

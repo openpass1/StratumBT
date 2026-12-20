@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::{
     Direction, Effect, Entry, Error, Input, Intent, Job, Report, Run, RunId, Settings, Transfer,
 };
@@ -42,7 +44,7 @@ impl State {
         }
         let mut next = current.clone();
         next.job.downloaded = downloaded;
-        next.run.as_mut()?.last_data = now;
+        next.run.as_mut()?.idle_since = Duration::from_secs(now);
         Some((i, next))
     }
 
@@ -177,11 +179,11 @@ impl State {
                 };
                 let run = entry.run.as_mut().expect("matched an existing run");
                 match report {
-                    Report::Checking if !run.stopping => run.last_data = now,
+                    Report::Checking if !run.stopping => run.idle_since = Duration::from_secs(now),
                     Report::VerifiedIncomplete { downloaded } if !run.stopping => {
                         entry.job.complete = false;
                         entry.job.downloaded = downloaded;
-                        run.last_data = now;
+                        run.idle_since = Duration::from_secs(now);
                         // A former seed needs a download slot before it can
                         // connect to peers again. Reconcile will restart it.
                     }
@@ -252,12 +254,13 @@ impl State {
         {
             return;
         }
-        let idle = u64::from(self.settings.idle_secs.get());
+        let idle = Duration::from_secs(self.settings.idle_secs.get().into());
+        let current = Duration::from_secs(now);
         let retry = now.saturating_add(u64::from(self.settings.retry_secs.get()));
         // Rotate at most one stalled run per actual waiting replacement.
         for entry in self.entries.iter_mut().filter(|e| e.eligible()).take(limit) {
             if let Some(run) = entry.run
-                && now.saturating_sub(run.last_data) >= idle
+                && current.saturating_sub(run.idle_since) >= idle
             {
                 entry.job.intent = Intent::RetryAt(retry);
                 replacements -= 1;
@@ -308,7 +311,7 @@ impl State {
             entry.run = Some(Run {
                 id,
                 transfer,
-                last_data: now,
+                idle_since: Duration::from_secs(now),
                 stopping: false,
             });
             effects.push(Effect::Start {

@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, sync::Arc};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -229,7 +229,9 @@ pub enum Transfer {
 pub(crate) struct Run {
     pub id: RunId,
     pub transfer: Transfer,
-    pub last_data: u64,
+    // Effective origin for the idle timeout. Keep fractions of a second
+    // across ticks when a transfer reports time blocked by a local limit.
+    pub idle_since: Duration,
     pub stopping: bool,
 }
 

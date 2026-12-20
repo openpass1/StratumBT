@@ -399,7 +399,11 @@ impl<'a> Session<'a> {
             if let Some(before) = waiting_since
                 && self.last_block <= before
             {
-                self.last_block += before.elapsed();
+                let waited = before.elapsed();
+                self.last_block += waited;
+                if let Some(monitor) = &self.network.monitor {
+                    monitor.request_waited(waited);
+                }
             }
         }
         Ok(Outcome::Complete)

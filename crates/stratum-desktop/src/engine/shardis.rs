@@ -220,8 +220,18 @@ impl Task {
     pub fn peers(&self) -> Vec<Peer> {
         self.state.connected()
     }
-    pub fn take_activity(&self) -> bool {
-        self.state.activity.swap(false, Ordering::AcqRel)
+    pub fn report_activity(
+        &self,
+        queue: &mut stratum_core::Queue,
+        now: u64,
+        run: stratum_core::RunId,
+    ) {
+        let activity = self.state.take_activity();
+        if activity.new_block {
+            queue.note_activity(now, run);
+        } else if !activity.rate_wait.is_zero() {
+            queue.discount_rate_wait(now, run, activity.rate_wait);
+        }
     }
     pub fn resume(&self) -> Result<()> {
         self.state.resume();

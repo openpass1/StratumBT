@@ -216,7 +216,7 @@ pub(super) struct State {
     pub downloaded: AtomicU64,
     pub uploaded: AtomicU64,
     pub left: AtomicU64,
-    pub activity: AtomicBool,
+    activity: Mutex<Activity>,
     scope: Scope,
     pool: Mutex<Pool>,
     // The engine caps each piece at 4 MiB or 256 blocks. Count a block
@@ -226,7 +226,17 @@ pub(super) struct State {
     latest: Mutex<Latest>,
 }
 
+#[derive(Default)]
+pub(super) struct Activity {
+    pub new_block: bool,
+    pub rate_wait: Duration,
+}
+
 impl State {
+    pub(super) fn take_activity(&self) -> Activity {
+        std::mem::take(&mut *self.activity.lock().unwrap())
+    }
+
     pub fn new(scope: Scope, limits: Arc<Limits>, length: u64) -> Self {
         Self {
             stop: Arc::default(),
@@ -235,7 +245,7 @@ impl State {
             downloaded: 0.into(),
             uploaded: 0.into(),
             left: length.into(),
-            activity: false.into(),
+            activity: Mutex::default(),
             scope,
             pool: Mutex::default(),
             received: Mutex::default(),
@@ -527,6 +537,10 @@ impl Monitor for State {
         budget.charge(bytes);
         true
     }
+    fn request_waited(&self, elapsed: Duration) {
+        let mut activity = self.activity.lock().unwrap();
+        activity.rate_wait = activity.rate_wait.saturating_add(elapsed);
+    }
     fn downloaded(&self, block: Block) {
         self.downloaded
             .fetch_add(block.len.into(), Ordering::Relaxed);
@@ -536,7 +550,7 @@ impl Monitor for State {
         let bit = 1u64 << (position % 64);
         if *word & bit == 0 {
             *word |= bit;
-            self.activity.store(true, Ordering::Release);
+            self.activity.lock().unwrap().new_block = true;
         }
     }
 }
@@ -732,17 +746,17 @@ fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
         len: BLOCK_SIZE,
     };
     state.downloaded(block);
-    assert!(state.activity.swap(false, Ordering::AcqRel));
+    assert!(state.take_activity().new_block);
     state.corrupt(peers[0]);
     assert_eq!(state.candidates(), peers[1..]);
     assert!(!state.allows_candidate(peers[0]));
     state.downloaded(block);
-    assert!(!state.activity.load(Ordering::Acquire));
+    assert!(!state.take_activity().new_block);
     state.downloaded(Block {
         begin: BLOCK_SIZE,
         ..block
     });
-    assert!(state.activity.load(Ordering::Acquire));
+    assert!(state.take_activity().new_block);
 }
 
 #[test]

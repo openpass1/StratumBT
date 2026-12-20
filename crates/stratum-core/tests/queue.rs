@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Duration};
 
 use stratum_core::{
     Direction, Effect, Entry, Error, Input::*, Queue, Report::*, RunId, Settings, Status, Torrent,
@@ -413,4 +413,53 @@ fn blocks_keep_slow_downloads_alive_without_committing_unverified_data() {
     let b = run(&q, "b");
     q.note_activity(350, a);
     assert_eq!(q.apply(360, Tick).unwrap(), [Effect::Stop { run: b }]);
+}
+
+#[test]
+fn only_time_blocked_by_the_local_limit_is_excluded_from_idle() {
+    let mut q = queue(&["a"]);
+    let a = run(&q, "a");
+    // A new candidate may join the queue after the rate-limited wait.
+    // Preserve 119 idle seconds that preceded 25 short scheduling waits.
+    for _ in 0..25 {
+        q.discount_rate_wait(120, a, Duration::from_millis(60));
+    }
+    assert!(q.apply(121, add("b")).unwrap().is_empty());
+    assert!(q.apply(121, Tick).unwrap().is_empty());
+    assert_eq!(entry(&q, "a").downloaded(), 0);
+    assert_eq!(q.apply(122, Tick).unwrap(), [Effect::Stop { run: a }]);
+    q.discount_rate_wait(122, a, Duration::MAX);
+    q.apply(122, Report(a, Stopped)).unwrap();
+    let b = run(&q, "b");
+    assert!(q.apply(123, add("c")).unwrap().is_empty());
+    q.discount_rate_wait(240, a, Duration::MAX);
+    assert_eq!(q.apply(242, Tick).unwrap(), [Effect::Stop { run: b }]);
+}
+
+#[test]
+fn progress_resets_rate_wait_and_a_bad_counter_cannot_buy_future_time() {
+    for action in [
+        None,
+        Some(Checking),
+        Some(VerifiedIncomplete { downloaded: 0 }),
+        Some(Progress { downloaded: 16384 }),
+    ] {
+        let mut q = queue(&["a", "b"]);
+        let a = run(&q, "a");
+        q.discount_rate_wait(119, a, Duration::MAX);
+        if let Some(report) = action {
+            q.apply(119, Report(a, report)).unwrap();
+        } else {
+            q.note_activity(119, a);
+        }
+        // A late wait measurement from before this report must not carry over.
+        q.discount_rate_wait(119, a, Duration::from_millis(500));
+        assert!(q.apply(238, Tick).unwrap().is_empty());
+        assert_eq!(q.apply(239, Tick).unwrap(), [Effect::Stop { run: a }]);
+    }
+
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.discount_rate_wait(1, a, Duration::MAX);
+    assert_eq!(q.apply(121, Tick).unwrap(), [Effect::Stop { run: a }]);
 }

@@ -239,6 +239,9 @@ pub trait Monitor: Send + Sync {
         self.requested(bytes);
         true
     }
+    /// A sendable request waited on our rate limit. Only reported while
+    /// no issued request or disk operation could be making progress.
+    fn request_waited(&self, _elapsed: Duration) {}
     fn downloaded(&self, _block: crate::pieces::Block) {}
     fn allows_candidate(&self, _addr: SocketAddr) -> bool {
         true

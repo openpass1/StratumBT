@@ -1,4 +1,5 @@
 //! Optional inbound pacing measurement. All loopback seeds answer immediately.
+mod slow;
 use std::{
     fs,
     net::Ipv4Addr,
@@ -76,15 +77,20 @@ struct Served {
     _socket: TcpStream,
 }
 
-async fn serve(job: Job, ready: Arc<Barrier>) -> Result<Served> {
+async fn offer(job: &Job) -> Result<TcpStream> {
     let (mut peer, _) = job.listener.accept().await?;
-    drop(job.listener);
     peer.set_nodelay(true)?;
     handshake(&mut peer, job.hash, 11 + job.id as u8).await?;
     assert_eq!(frame(&mut peer).await?, [2]);
     peer.write_u32(1 + PIECES as u32 / 8).await?;
     peer.write_u8(5).await?;
     peer.write_all(&[0xff; PIECES / 8]).await?;
+    Ok(peer)
+}
+
+async fn serve(job: Job, ready: Arc<Barrier>) -> Result<Served> {
+    let mut peer = offer(&job).await?;
+    drop(job.listener);
     let mut sent = [false; PIECES];
     let mut requests = Vec::with_capacity(PIECES);
     ready.wait().await;
