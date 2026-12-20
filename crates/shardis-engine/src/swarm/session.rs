@@ -60,6 +60,7 @@ pub(super) struct Session<'a> {
     last_error: Option<io::Error>,
     network: Network,
     changed: bool,
+    attempts_changed: bool,
     last_block: Instant,
 }
 
@@ -78,6 +79,7 @@ impl<'a> Session<'a> {
             last_error: None,
             network: Network::default(),
             changed: false,
+            attempts_changed: false,
             last_block: Instant::now(),
         }
     }
@@ -101,6 +103,7 @@ impl<'a> Session<'a> {
             closed: false,
             connected: false,
         });
+        self.attempts_changed = true;
     }
 
     fn discover(
@@ -108,20 +111,22 @@ impl<'a> Session<'a> {
         list: Vec<SocketAddr>,
         meta: &V1<'_>,
         sender: &mpsc::Sender<(usize, Event)>,
-    ) {
+    ) -> usize {
         let start = self.stats.addresses.len();
         super::extend_candidates(&self.network, &mut self.stats.addresses, list, 8);
         self.stats.by_peer.resize(self.stats.addresses.len(), 0);
         for id in start..self.stats.addresses.len() {
             self.attach(self.stats.addresses[id], meta, sender);
         }
+        self.stats.addresses.len() - start
     }
 
     fn publish(&mut self, periodic: bool) {
-        if !self.changed && !periodic {
+        if !self.changed && !periodic && !self.attempts_changed {
             return;
         }
-        if self.network.pex {
+        // Pending or failed handshakes affect the host's counters only.
+        if self.network.pex && (self.changed || periodic) {
             let peers: Vec<_> = self
                 .peers
                 .iter()
@@ -133,6 +138,7 @@ impl<'a> Session<'a> {
             }
         }
         self.changed = false;
+        self.attempts_changed = false;
         if let Some(monitor) = &self.network.monitor {
             let report: Vec<_> = self
                 .peers
@@ -140,6 +146,7 @@ impl<'a> Session<'a> {
                 .enumerate()
                 .map(|(id, p)| network::Peer {
                     address: self.stats.addresses[id],
+                    connecting: !p.closed && !p.connected,
                     connected: p.connected,
                     seed: p.connected && p.have.iter().all(|&b| b),
                     received: self.stats.by_peer[id],
@@ -233,6 +240,9 @@ impl<'a> Session<'a> {
         self.last_block = Instant::now();
         self.last_error = None;
         self.changed = false;
+        if let Some(monitor) = &self.network.monitor {
+            monitor.group_started();
+        }
         for i in 0..self.stats.addresses.len() {
             self.attach(self.stats.addresses[i], meta, &sender);
         }
@@ -352,8 +362,11 @@ impl<'a> Session<'a> {
                                     m.peer_connected(self.stats.addresses[id]);
                                 }
                             }
-                            Event::Peers(list) if self.network.pex=>{
-                                self.discover(list,meta,sender);
+                            Event::Peers(list) if self.network.pex => {
+                                let added = self.discover(list, meta, sender);
+                                if added > 0 && let Some(monitor) = &self.network.monitor {
+                                    monitor.pex_added(added);
+                                }
                             }
                             other=>self.receive(id,other,disk)?,
                         }
@@ -415,6 +428,7 @@ impl<'a> Session<'a> {
 
     fn disconnect(&mut self, id: usize, reason: io::Error) {
         let peer = &mut self.peers[id];
+        self.attempts_changed |= !peer.closed && !peer.connected;
         peer.closed = true;
         self.changed |= peer.connected;
         peer.connected = false;

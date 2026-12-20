@@ -1,10 +1,12 @@
 import { ListView } from "std-widgets.slint";
-import { Colors, Glyph, Label, Hint, Action, Meter, Rule, Panel } from "controls.slint";
+import { Colors, Glyph, Label, Hint, Action, Meter, Rule, VRule, Panel } from "controls.slint";
 
 export struct Row {
     number: int, auditing: bool, key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
     state: int, status: string, down: string, up: string, eta: string, path: string, note: string,
     seeds: string, peers: string, magnet: string, file-count: int, resume: bool, stop: bool, raise: bool, lower: bool,
+    peer-status: string, peer-sources: string, known: string,
+    live-seeds: string, live-peers: string, estimate-seeds: string, estimate-peers: string,
 }
 export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, path: string }
 export struct Filter { name: string, count: int, glyph: image }
@@ -325,6 +327,60 @@ export component Inspector inherits Panel {
     }
 }
 
+component PeerCount inherits Hint {
+    in property <string> value;
+    in property <bool> live;
+    text: value == "" ? "—" : value;
+    color: self.text == "—" ? Colors.muted : live ? Colors.ink : Colors.text;
+    font-weight: 600;
+}
+
+component PeerGroup inherits HorizontalLayout {
+    in property <bool> live;
+    in property <string> seeds;
+    in property <string> peers;
+    in property <length> caption-size;
+    spacing: 4px;
+    Hint { text: root.live ? "Подключено" : "Оценка трекеров"; font-size: root.caption-size; font-weight: 600; color: Colors.text; }
+    Hint { text: "Сиды"; font-size: root.caption-size; }
+    PeerCount { value: root.seeds; live: root.live; font-size: root.caption-size; }
+    Hint { text: "Пиры"; font-size: root.caption-size; }
+    PeerCount { value: root.peers; live: root.live; font-size: root.caption-size; }
+}
+
+component PeerSummary inherits VerticalLayout {
+    in property <Row> item;
+    in property <bool> narrow;
+    private property <length> caption-size: narrow ? 11px : 12px;
+    spacing: 1px;
+    Rectangle {
+        height: 25px; border-radius: 6px; background: Colors.bg;
+        HorizontalLayout {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            padding-left: 8px; padding-right: 8px; spacing: root.narrow ? 5px : 8px; alignment: space-between;
+            PeerGroup { live: true; seeds: root.item.live-seeds; peers: root.item.live-peers; caption-size: root.caption-size; }
+            VRule { height: 15px; cross-axis-self-alignment: center; }
+            PeerGroup { seeds: root.item.estimate-seeds; peers: root.item.estimate-peers; caption-size: root.caption-size; }
+            VRule { height: 15px; cross-axis-self-alignment: center; }
+            HorizontalLayout {
+                spacing: 5px;
+                Hint { text: "Известно адресов"; font-size: root.caption-size; font-weight: 600; color: Colors.text; }
+                PeerCount { value: root.item.known; font-size: root.caption-size; }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 19px; padding-left: 5px; padding-right: 8px; spacing: 7px;
+        Glyph { source: @image-url("icons/net.svg"); width: 15px; height: 15px; cross-axis-self-alignment: center; colorize: Colors.ink; }
+        Hint { text: root.item.peer-status; color: Colors.text; font-weight: 500; min-width: 0px; horizontal-stretch: 1; }
+        Hint { text: "Счётчики не суммируются"; font-size: 11px; }
+    }
+    if root.item.peer-sources != "": HorizontalLayout {
+        height: 16px; padding-left: 27px; padding-right: 8px;
+        Hint { text: root.item.peer-sources; min-width: 0px; horizontal-stretch: 1; }
+    }
+}
+
 export component Details inherits Panel {
     in property <Row> item;
     in property <[Line]> lines;
@@ -334,7 +390,7 @@ export component Details inherits Panel {
     callback change-tab(int);
     callback file-menu(Line,length,length);
     VerticalLayout {
-        padding-left: 14px; padding-right: 14px; padding-bottom: 10px; spacing: 5px;
+        padding-left: 14px; padding-right: 14px; padding-bottom: root.tab == 2 ? 6px : 10px; spacing: 5px;
         HorizontalLayout {
             height: 40px; spacing: 10px;
             for title[i] in ["Обзор", "Файлы", "Пиры", "Трекеры", "Журнал"]: Rectangle {
@@ -386,10 +442,11 @@ export component Details inherits Panel {
             Hint { text: "Прогресс"; width: 76px; horizontal-alignment: right; }
             Hint { text: "Состояние"; width: 104px; horizontal-alignment: right; }
         }
+        if root.tab == 2 && root.item.peer-status != "": PeerSummary { item: root.item; narrow: root.width < 740px; }
         if root.tab != 0 && (root.item.key != "" || root.tab == 4): ListView {
             vertical-stretch: 1;
             for line in root.lines: Rectangle {
-                height: 31px;
+                height: root.tab == 2 ? 27px : 31px;
                 border-radius: 6px;
                 background: mouse.has-hover && line.file ? Colors.hover : transparent;
                 mouse := TouchArea {

@@ -5,7 +5,7 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -15,7 +15,7 @@ use std::{
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use shardis_engine::{
     metainfo::Info,
-    network::{Monitor, Network},
+    network::{Monitor, Network, Peer},
     storage::{FileIo, Layout},
     wire::{SwarmOptions, SwarmStats},
 };
@@ -73,12 +73,17 @@ struct Attempts {
     delay: Duration,
     offers: Vec<Vec<SocketAddr>>,
     blocked: Option<SocketAddr>,
+    groups: AtomicUsize,
     losses: AtomicUsize,
     failures: AtomicUsize,
     polls: AtomicUsize,
 }
 
 impl Monitor for Attempts {
+    fn group_started(&self) {
+        self.groups.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn exhausted(&self) {
         self.losses.fetch_add(1, Ordering::SeqCst);
     }
@@ -102,7 +107,8 @@ impl Monitor for Attempts {
 }
 
 impl Attempts {
-    fn assert_single_loss(&self) {
+    fn assert_single_loss(&self, groups: usize) {
+        assert_eq!(self.groups.load(Ordering::SeqCst), groups);
         assert_eq!(self.losses.load(Ordering::SeqCst), 1);
         assert_eq!(self.failures.load(Ordering::SeqCst), 1);
     }
@@ -218,9 +224,22 @@ fn a_monitor_without_a_retry_policy_preserves_the_network_error() -> io::Result<
     struct Passive {
         losses: AtomicUsize,
         replacement: SocketAddr,
+        reports: Mutex<Vec<(usize, usize, usize)>>,
     }
 
     impl Monitor for Passive {
+        fn peers(&self, peers: &[Peer]) {
+            let counts = (
+                peers.len(),
+                peers.iter().filter(|p| p.connecting).count(),
+                peers.iter().filter(|p| p.connected).count(),
+            );
+            let mut reports = self.reports.lock().unwrap();
+            if reports.last() != Some(&counts) {
+                reports.push(counts);
+            }
+        }
+
         fn exhausted(&self) {
             self.losses.fetch_add(1, Ordering::SeqCst);
         }
@@ -237,6 +256,7 @@ fn a_monitor_without_a_retry_policy_preserves_the_network_error() -> io::Result<
     let monitor = Arc::new(Passive {
         losses: AtomicUsize::new(0),
         replacement: replacement.local_addr()?,
+        reports: Mutex::default(),
     });
     let host = Host::default();
     let error = transfer(&host, &options(monitor.clone())).unwrap_err();
@@ -245,6 +265,11 @@ fn a_monitor_without_a_retry_policy_preserves_the_network_error() -> io::Result<
         ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
     ));
     assert_eq!(monitor.losses.load(Ordering::SeqCst), 1);
+    // The failed handshake stops counting as pending before group teardown.
+    assert_eq!(
+        *monitor.reports.lock().unwrap(),
+        [(1, 1, 0), (1, 0, 0), (0, 0, 0)]
+    );
     assert_eq!(host.checks.get(), 1);
     untouched(&replacement);
     Ok(())
@@ -286,7 +311,7 @@ fn stop_interrupts_backoff_and_waiting_for_new_candidates() -> io::Result<()> {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
             assert!(finished >= requested && finished - requested < Duration::from_secs(1));
         });
-        monitor.assert_single_loss();
+        monitor.assert_single_loss(1);
         assert_eq!(host.checks.get(), 1);
         assert_eq!(host.writes.get(), 0);
         untouched(&trap);
@@ -309,7 +334,7 @@ fn the_original_deadline_applies_to_backoff_and_empty_candidate_polls() {
         let elapsed = start.elapsed();
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         assert!(elapsed >= options.timeout && elapsed < Duration::from_secs(2));
-        monitor.assert_single_loss();
+        monitor.assert_single_loss(1);
         assert_eq!(monitor.polls.load(Ordering::SeqCst) > 0, delay.is_zero());
         assert_eq!(host.checks.get(), 1);
     }
@@ -329,7 +354,7 @@ fn reauthorization_or_cached_identity_failure_prevents_reconnecting() -> io::Res
         };
         let error = transfer(&host, &options(monitor.clone())).unwrap_err();
         assert_eq!(error.kind(), kind);
-        monitor.assert_single_loss();
+        monitor.assert_single_loss(1);
         assert_eq!(host.checks.get(), 2);
         assert_eq!(
             host.validations.get(),
@@ -386,7 +411,7 @@ fn rejected_candidates_are_skipped_and_disk_failure_never_retries() -> io::Resul
                 assert!(host.bytes.borrow().is_empty());
             }
         }
-        monitor.assert_single_loss();
+        monitor.assert_single_loss(2);
         assert_eq!(host.checks.get(), 2);
         assert_eq!(host.validations.get(), 1);
         assert_eq!(host.writes.get(), 1);

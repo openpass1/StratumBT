@@ -88,6 +88,14 @@ async fn same_queue_slot_and_partial_piece_survive_loss_of_every_peer() -> Resul
         ensure!(Instant::now() < deadline, "no replacement connection");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let snapshot = engine.snapshot(run.unwrap()).unwrap();
+    let sources = snapshot.sources.unwrap();
+    assert_eq!(snapshot.discovered, 1);
+    assert_eq!(snapshot.totals.seeds, None);
+    assert_eq!(
+        (sources.groups, sources.retry_in, sources.connecting),
+        (2, None, 0)
+    );
     assert_eq!(seed.await??, 16384);
     assert_eq!(fs::read(target.join("out.bin"))?, data);
     engine.shutdown().await

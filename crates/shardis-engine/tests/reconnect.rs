@@ -13,7 +13,7 @@ use std::{
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use shardis_engine::{
     metainfo::Info,
-    network::{Monitor, Network},
+    network::{Monitor, Network, Peer},
     storage::{FileIo, Layout},
     wire::{SwarmOptions, V1},
 };
@@ -23,6 +23,7 @@ const LIMIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct Trace {
+    events: Vec<&'static str>,
     reads: Vec<usize>,  // piece indices
     writes: Vec<usize>, // block indices
     checks: Vec<usize>, // read count when the host revalidates the storage binding
@@ -52,6 +53,7 @@ impl FileIo for Host {
 
     fn validate_cached(&self) -> io::Result<()> {
         let mut trace = self.trace.lock().unwrap();
+        trace.events.push("revalidated");
         let settled = (trace.reads.len(), trace.writes.len());
         trace.revalidated.push(settled);
         Ok(())
@@ -84,6 +86,27 @@ impl FileIo for Host {
 }
 
 impl Monitor for Host {
+    fn group_started(&self) {
+        self.trace.lock().unwrap().events.push("started");
+    }
+
+    fn peer_connected(&self, _: SocketAddr) {
+        self.trace.lock().unwrap().events.push("connected");
+    }
+
+    fn peers(&self, peers: &[Peer]) {
+        let mut trace = self.trace.lock().unwrap();
+        if peers.is_empty() {
+            trace.events.push("drained");
+        } else if peers[0].connecting && trace.events.last() != Some(&"connecting") {
+            trace.events.push("connecting");
+        }
+    }
+
+    fn pex_added(&self, _: usize) {
+        panic!("a monitor candidate was counted as PEX");
+    }
+
     fn candidates(&self) -> Vec<SocketAddr> {
         let mut trace = self.trace.lock().unwrap();
         let batch = usize::from(!trace.exhausted.is_empty());
@@ -94,12 +117,14 @@ impl Monitor for Host {
 
     fn exhausted(&self) {
         let mut trace = self.trace.lock().unwrap();
+        trace.events.push("exhausted");
         let completed = (trace.reads.len(), trace.writes.len());
         trace.exhausted.push(completed);
     }
 
     fn retry_delay(&self, failures: u32) -> Option<Duration> {
         let mut trace = self.trace.lock().unwrap();
+        trace.events.push("retry");
         trace.delays.push(failures);
         (trace.delays.len() == 1).then_some(Duration::ZERO)
     }
@@ -230,6 +255,22 @@ fn exercise(pieces: usize, piece_size: usize, bad_first_block: bool) -> io::Resu
     file.read_to_end(&mut result)?;
     assert!(result == data, "payload differs from the original");
     let trace = host.trace.lock().unwrap();
+    assert_eq!(
+        trace.events,
+        [
+            "started",
+            "connecting",
+            "connected",
+            "drained",
+            "exhausted",
+            "retry",
+            "revalidated",
+            "started",
+            "connecting",
+            "connected",
+            "drained",
+        ]
+    );
     assert!(
         trace.corrupt.is_empty(),
         "misattributed a mixed-source failure"

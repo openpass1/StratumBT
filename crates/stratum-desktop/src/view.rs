@@ -1,4 +1,6 @@
-use std::{collections::VecDeque, num::NonZeroU32, path::Path};
+mod peers;
+
+use std::{borrow::Cow, collections::VecDeque, num::NonZeroU32, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use shardis::engine::{Engine, Phase, now};
@@ -216,10 +218,8 @@ fn member_count(active: Option<u32>, total: Option<u64>) -> SharedString {
     match (active, total) {
         (None, None) => "—".into(),
         (Some(n), None) => format!("{n} (—)").into(),
-        (n, Some(total)) => {
-            let active = n.unwrap_or_default();
-            format!("{active} ({})", total.max(u64::from(active))).into()
-        }
+        (Some(active), Some(total)) => format!("{active} ({total})").into(),
+        (None, Some(total)) => format!("— ({total})").into(),
     }
 }
 
@@ -227,7 +227,15 @@ fn member_count(active: Option<u32>, total: Option<u64>) -> SharedString {
 enum SortValue {
     Text(String),
     Number(u128),
-    Members(u32, Option<u64>),
+    Members(Option<u32>, Option<u64>),
+}
+
+fn measured<T: Ord>(a: &Option<T>, b: &Option<T>, descending: bool) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) if descending => b.cmp(a),
+        (Some(a), Some(b)) => a.cmp(b),
+        _ => b.is_some().cmp(&a.is_some()),
+    }
 }
 
 impl View {
@@ -240,9 +248,11 @@ impl View {
 
     fn sorted(&self, mut items: Vec<(Option<SortValue>, Row)>) -> Vec<Row> {
         items.sort_by(|(a, _), (b, _)| match (a, b) {
-            (Some(a), Some(b)) if self.descending => b.cmp(a),
-            (Some(a), Some(b)) => a.cmp(b),
-            _ => b.is_some().cmp(&a.is_some()),
+            (Some(SortValue::Members(a, a_total)), Some(SortValue::Members(b, b_total))) => {
+                measured(a, b, self.descending)
+                    .then_with(|| measured(a_total, b_total, self.descending))
+            }
+            _ => measured(a, b, self.descending),
         });
         items.into_iter().map(|(_, row)| row).collect()
     }
@@ -274,12 +284,7 @@ impl View {
             let seeds = live.map_or(0, |s| s.seeds);
             let peers = live.map_or(0, |s| s.peers);
             let connected = seeds + peers;
-            let totals = match engine.running_engine() {
-                EngineKind::Libtorrent | EngineKind::Shardis => {
-                    stats.map(|s| s.totals).unwrap_or_default()
-                }
-                EngineKind::Rqbit => engine.totals(&t.key),
-            };
+            let totals = peers::estimates(engine, &t.key, stats);
             down += d;
             up += u;
             let (state, label) = match status {
@@ -322,7 +327,13 @@ impl View {
                     "Проверено · все выбранные файлы совпадают".into()
                 }
                 Status::Queued => "Ожидает свободного места в очереди".into(),
-                Status::Downloading if connected == 0 => "Поиск пиров…".into(),
+                Status::Downloading
+                    if connected == 0
+                        || live
+                            .is_some_and(|x| x.sources.is_some_and(|s| s.retry_in.is_some())) =>
+                {
+                    peers::status(status, live, now())
+                }
                 _ => format!("Папка загрузки   ·   {path}"),
             };
             let progress = if total > 0 {
@@ -347,9 +358,9 @@ impl View {
                 )),
                 4 => Some(SortValue::Text(label.to_lowercase())),
                 5 => (live.is_some() || totals.seeds.is_some())
-                    .then_some(SortValue::Members(seeds, totals.seeds)),
+                    .then_some(SortValue::Members(live.map(|_| seeds), totals.seeds)),
                 6 => (live.is_some() || totals.peers.is_some())
-                    .then_some(SortValue::Members(peers, totals.peers)),
+                    .then_some(SortValue::Members(live.map(|_| peers), totals.peers)),
                 7 => Some(SortValue::Number(d.into())),
                 8 => Some(SortValue::Number(u.into())),
                 9 => (d > 0 && !entry.complete())
@@ -415,11 +426,12 @@ impl View {
 
                     raise: movable && first != Some(&t.key),
                     lower: movable && last != Some(&t.key),
+                    ..Default::default()
                 },
             ));
         }
         let rows = self.sorted(rows);
-        let current = rows
+        let mut current = rows
             .iter()
             .find(|r| r.key.as_str() == self.key)
             .or_else(|| rows.first())
@@ -507,39 +519,42 @@ impl View {
                     }
                 }
                 2 => {
+                    peers::describe(
+                        &mut current,
+                        entry.status(),
+                        stats,
+                        peers::estimates(engine, &t.key, stats),
+                        engine.running_engine(),
+                        now(),
+                    );
                     if let Some(id) = run
-                        && let Ok(peers) = engine.connected_peers(id)
+                        && stats.is_some_and(|s| s.phase == Phase::Live)
                     {
-                        for peer in peers {
-                            lines.push(line(
-                                format!("{}    {}", peer.address, peer.client),
-                                format!(
-                                    "↓ {}     ↑ {}",
-                                    bytes(peer.downloaded),
-                                    bytes(peer.uploaded)
-                                ),
-                            ));
+                        let rows = stats.and_then(|s| s.peer_rows.as_deref()).map_or_else(
+                            || engine.connected_peers(id).map(Cow::Owned),
+                            |rows| Ok(Cow::Borrowed(rows)),
+                        );
+                        match rows {
+                            Ok(peers) => {
+                                for peer in peers.iter() {
+                                    lines.push(line(
+                                        format!(
+                                            "{}    {}",
+                                            peer.address,
+                                            peers::client(&peer.client)
+                                        ),
+                                        format!(
+                                            "↓ {}     ↑ {}",
+                                            bytes(peer.downloaded),
+                                            bytes(peer.uploaded)
+                                        ),
+                                    ));
+                                }
+                                lines.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+                            }
+                            Err(_) => lines.push(line("Список подключений недоступен", "")),
                         }
-                        lines.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
                     }
-                    let discovered = stats
-                        .filter(|s| s.phase == Phase::Live)
-                        .map(|s| format!("Известно адресов   {}", s.discovered))
-                        .unwrap_or_default();
-                    lines.insert(
-                        0,
-                        line(
-                            format!("Сиды   {}     Пиры   {}", current.seeds, current.peers),
-                            discovered,
-                        ),
-                    );
-                    lines.insert(
-                        1,
-                        line(
-                            "В скобках указана оценка трекеров. Прочерк означает, что данных нет.",
-                            "",
-                        ),
-                    );
                 }
                 3 => {
                     if let Some(m) = meta {
@@ -688,7 +703,9 @@ pub fn graph(history: ModelRc<Sample>, down: slint::Color, up: slint::Color) -> 
 #[test]
 fn active_and_estimated_counts_are_distinct() {
     assert_eq!(member_count(Some(3), Some(120)).as_str(), "3 (120)");
-    assert_eq!(member_count(Some(3), Some(2)).as_str(), "3 (3)");
+    assert_eq!(member_count(Some(3), Some(2)).as_str(), "3 (2)");
+    assert_eq!(member_count(Some(3), Some(0)).as_str(), "3 (0)");
+    assert_eq!(member_count(None, Some(5)).as_str(), "— (5)");
     assert_eq!(member_count(Some(0), Some(0)).as_str(), "0 (0)");
     assert_eq!(member_count(Some(2), None).as_str(), "2 (—)");
     assert_eq!(member_count(None, None).as_str(), "—");
@@ -723,4 +740,38 @@ fn sort_is_numeric_stable_and_keeps_unknown_values_last() {
     assert_eq!(numbers(&view), [1, 3, 4, 2]);
     view.sort(0);
     assert!(!view.descending);
+}
+
+#[test]
+fn member_sort_preserves_unknown_counts_in_both_directions() {
+    let mut view = View::default();
+    let sorted = |view: &View| {
+        let rows = [
+            (1, Some(SortValue::Members(None, Some(15)))),
+            (2, Some(SortValue::Members(Some(0), Some(2)))),
+            (3, Some(SortValue::Members(Some(0), None))),
+            (4, Some(SortValue::Members(Some(3), Some(5)))),
+            (5, None),
+            (6, Some(SortValue::Members(Some(0), Some(4)))),
+        ]
+        .into_iter()
+        .map(|(number, rank)| {
+            (
+                rank,
+                Row {
+                    number,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+        view.sorted(rows)
+            .into_iter()
+            .map(|row| row.number)
+            .collect::<Vec<_>>()
+    };
+    view.sort(5);
+    assert_eq!(sorted(&view), [2, 6, 3, 4, 1, 5]);
+    view.sort(5);
+    assert_eq!(sorted(&view), [4, 6, 2, 3, 1, 5]);
 }

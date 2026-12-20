@@ -54,7 +54,13 @@ export component App inherits Window {
         anchor-x = at-x; anchor-y = at-y; menu = kind;
     }
     function mark-row(row: Row) {
-        current = row;
+        if current.key != row.key {
+            // The next model refresh may wait until dragging has finished.
+            // Never offer peer or file data under a different selection.
+            lines = [];
+            pieces = [];
+            current = row;
+        }
         select(row.key);
     }
     public function request-remove(row: Row, purge: bool) {
@@ -66,8 +72,8 @@ export component App inherits Window {
         }
     }
     in property <[int]> counts;
-    in property <[float]> pieces;
-    in property <[Line]> lines;
+    in-out property <[float]> pieces;
+    in-out property <[Line]> lines;
     in property <[Sample]> history;
     in property <string> down;
     in property <string> up;
@@ -128,6 +134,7 @@ export component App inherits Window {
             if modal == 8 {
                 action("decline"); modal = 3; return;
             }
+            if modal == 1 || modal == 2 || modal == 3 { magnet = ""; }
             if modal == 2 || modal == 3 { action("cancel"); }
             modal = (modal == 5 || modal == 7) && return-to-settings ? 4 : 0;
             return-to-settings = false;

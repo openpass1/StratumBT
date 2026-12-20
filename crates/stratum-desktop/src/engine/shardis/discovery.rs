@@ -14,7 +14,7 @@ use shardis_engine::{
     tracker::{self, Announce, Event, Reply},
 };
 
-use super::State;
+use super::{State, state::Discovery};
 use crate::swarm::Totals;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -193,10 +193,8 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
             if query_dht {
                 let peers =
                     dht::lookup(scope, torrent.hash, &[], None, REQUEST_TIMEOUT, &state.stop);
-                let found = peers.is_ok_and(|peers| {
-                    state.extend(&peers);
-                    !peers.is_empty()
-                });
+                state.discovery(Discovery::Dht, peers.as_deref().ok());
+                let found = peers.is_ok_and(|peers| !peers.is_empty());
                 dht_at = Instant::now() + Duration::from_secs(if found { 900 } else { 300 });
             } else if let Some((source, event)) = next {
                 request.event = event;
@@ -211,9 +209,12 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
                     Ok(reply) => {
                         source.success(Instant::now(), scope, &reply);
                         completed |= event == Event::Completed;
-                        state.extend(&reply.peers);
+                        state.discovery(Discovery::Tracker, Some(&reply.peers));
                     }
-                    Err(_) => source.failure(Instant::now()),
+                    Err(_) => {
+                        source.failure(Instant::now());
+                        state.discovery(Discovery::Tracker, None);
+                    }
                 }
             }
         }
@@ -363,6 +364,12 @@ mod tests {
             assert_eq!(field("event="), event);
             assert_eq!(field("left="), Some(left));
             assert!(lines.any(|l| l.unwrap().is_empty()));
+            if path == "/second" && event == Some("started") {
+                // The fallback is in flight after a failed primary announce.
+                let info = state.snapshot().unwrap().sources.unwrap();
+                assert_eq!(info.tracker, Some(0));
+                assert!(info.tracker_failed);
+            }
             let body = match count {
                 Some(n) => {
                     // Only the primary needs a short interval. Completion
@@ -394,6 +401,10 @@ mod tests {
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(5));
             }
+            let info = state.snapshot().unwrap().sources.unwrap();
+            assert_eq!(info.tracker, Some(0));
+            assert!(!info.tracker_failed);
+            assert_eq!(info.dht, None);
             drop(stop);
             exchange("/second", Some("stopped"), "0", Some(3));
             exchange("/first", Some("stopped"), "0", Some(1));

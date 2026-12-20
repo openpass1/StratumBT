@@ -7,14 +7,14 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
     process::{Child, Command},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use shardis_engine::{
-    network::Network,
+    network::{Monitor, Network},
     storage::Part,
     wire::{SwarmOptions, V1},
 };
@@ -24,6 +24,21 @@ const HASH: [u8; 20] = [41; 20];
 const PEER_ID: [u8; 20] = *b"-SH0001-abcdefghijkl";
 const SIZE: usize = 16384;
 const LIMIT: Duration = Duration::from_secs(8);
+
+struct Admissions {
+    blocked: SocketAddr,
+    batches: Mutex<Vec<usize>>,
+}
+
+impl Monitor for Admissions {
+    fn allows_candidate(&self, addr: SocketAddr) -> bool {
+        addr != self.blocked
+    }
+
+    fn pex_added(&self, count: usize) {
+        self.batches.lock().unwrap().push(count);
+    }
+}
 
 fn accept(listener: TcpListener) -> io::Result<TcpStream> {
     let start = Instant::now();
@@ -62,6 +77,7 @@ fn read(socket: &mut TcpStream) -> io::Result<Vec<u8>> {
 fn serve(
     listener: TcpListener,
     other: SocketAddr,
+    blocked: SocketAddr,
     index: u8,
     data: &[u8],
     ready: mpsc::Sender<()>,
@@ -85,14 +101,16 @@ fn serve(
     send(&mut socket, &[1])?;
     let mut compact = Ipv4Addr::LOCALHOST.octets().to_vec();
     compact.extend_from_slice(&other.port().to_be_bytes());
-    if index == 0 {
-        let mut hints = b"\x14\x03d5:added18:".to_vec();
-        hints.extend_from_slice(&compact);
-        hints.extend_from_slice(&compact);
-        hints.extend_from_slice(&[192, 0, 2, 1, 0, 80]); // outside the lab
-        hints.extend_from_slice(b"7:added.f3:\0\0\0e");
-        send(&mut socket, &hints)?;
-    }
+    // Only the first peer adds a new candidate. The second refers back
+    // to the already connected first peer. Both include rejected offers.
+    let mut hints = b"\x14\x03d5:added24:".to_vec();
+    hints.extend_from_slice(&compact);
+    hints.extend_from_slice(&compact);
+    hints.extend_from_slice(&[192, 0, 2, 1, 0, 80]); // outside the lab
+    hints.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    hints.extend_from_slice(&blocked.port().to_be_bytes());
+    hints.extend_from_slice(b"7:added.f4:\0\0\0\0e");
+    send(&mut socket, &hints)?;
     let mut pex = b"\x14\x49d5:added6:".to_vec();
     pex.extend_from_slice(&compact);
     pex.extend_from_slice(b"7:added.f1:\x10e");
@@ -114,6 +132,13 @@ fn pex_discovers_second_source_and_announces_only_live_connections() -> io::Resu
     let b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let first = a.local_addr()?;
     let second = b.local_addr()?;
+    let denied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    denied.set_nonblocking(true)?;
+    let blocked = denied.local_addr()?;
+    let monitor = Arc::new(Admissions {
+        blocked,
+        batches: Mutex::default(),
+    });
     let data = vec![9; SIZE + 7];
     let hashes: Vec<[u8; 20]> = data
         .chunks(SIZE)
@@ -136,6 +161,7 @@ fn pex_discovers_second_source_and_announces_only_live_connections() -> io::Resu
         network: Network {
             pex: true,
             peer_id: Some(PEER_ID),
+            monitor: Some(monitor.clone()),
             ..Default::default()
         },
         ..Default::default()
@@ -143,13 +169,16 @@ fn pex_discovers_second_source_and_announces_only_live_connections() -> io::Resu
     let (a_ready, wait_a) = mpsc::channel();
     let (b_ready, wait_b) = mpsc::channel();
     let result = thread::scope(|scope| {
-        let initial = scope.spawn(|| serve(a, second, 0, &data[..SIZE], a_ready, wait_b));
-        let discovered = scope.spawn(|| serve(b, first, 1, &data[SIZE..], b_ready, wait_a));
+        let initial = scope.spawn(|| serve(a, second, blocked, 0, &data[..SIZE], a_ready, wait_b));
+        let discovered =
+            scope.spawn(|| serve(b, first, blocked, 1, &data[SIZE..], b_ready, wait_a));
         let result = spec.download_swarm(&[first], vec![part], &options);
         initial.join().unwrap()?;
         discovered.join().unwrap()?;
         result
     })?;
+    assert_eq!(*monitor.batches.lock().unwrap(), [1]);
+    assert_eq!(denied.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     assert_eq!(result.stats.addresses, [first, second]);
     assert_eq!(result.stats.by_peer, [SIZE as u64, 7]);
     assert_eq!(fs::read(target.path())?, data);

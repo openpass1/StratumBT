@@ -191,6 +191,11 @@ impl Scope {
 
 /// Called by the coordinator. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
+    /// Once before attempting any connections in the initial or a replacement group.
+    fn group_started(&self) {}
+    /// Number of new PEX candidates admitted to this group after filtering.
+    /// Empty batches and offers from other discovery sources are not reported.
+    fn pex_added(&self, _count: usize) {}
     /// Additional candidates since the last call, subject to the same scope and capacity checks.
     fn candidates(&self) -> Vec<SocketAddr> {
         Vec::new()
@@ -220,6 +225,8 @@ pub trait Monitor: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct Peer {
     pub address: SocketAddr,
+    /// Connection or BitTorrent handshake is still in progress.
+    pub connecting: bool,
     pub connected: bool,
     pub seed: bool,
     pub received: u64,

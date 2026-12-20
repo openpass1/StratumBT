@@ -94,7 +94,9 @@ fn desktop_views() -> Result<()> {
     click(&app, 245., 40.);
     assert_eq!(app.get_modal(), 1);
     capture(&app, "add")?;
+    app.set_magnet("magnet:?tr=private-marker".into());
     app.invoke_cancel();
+    assert!(app.get_magnet().is_empty());
     let data = [
         (
             "Ubuntu 24.04.2 LTS",
@@ -187,7 +189,15 @@ fn desktop_views() -> Result<()> {
     click(&app, 225., 115.);
     assert!(matches!(rx.try_recv(), Ok(Command::Sort(0))));
     app.set_sort_column(0);
+    let original_pieces = app.get_pieces();
+    app.set_lines(view::model(vec![Line {
+        name: "peer from first row".into(),
+        ..Default::default()
+    }]));
     drag(&app, 242., 154.);
+    assert_eq!(app.get_lines().row_count(), 0);
+    assert_eq!(app.get_pieces().row_count(), 0);
+    app.set_pieces(original_pieces);
     assert!(matches!(rx.try_recv(), Ok(Command::Select(k)) if k=="2"));
     assert!(
         matches!(rx.try_recv(),Ok(Command::Queue(Input::Reorder{key,target})) if key=="2" && target=="0")
@@ -366,8 +376,76 @@ fn desktop_views() -> Result<()> {
     click(&app, 280., 198.);
     click(&app, 280., 198.);
     assert!(matches!(actions.try_recv(),Ok((name,key)) if name=="folder" && key=="1"));
+    peer_examples(&app, first)?;
     app.hide()?;
     Ok(())
+}
+
+fn peer_examples(app: &App, first: Row) -> Result<()> {
+    let mut prefs = app.get_prefs();
+    prefs.theme = 1;
+    app.set_prefs(prefs.clone());
+    app.window().set_size(LogicalSize::new(1240., 762.));
+    let active = Row {
+        seeds: "5 (158)".into(),
+        peers: "2 (86)".into(),
+        live_seeds: "5".into(),
+        live_peers: "2".into(),
+        estimate_seeds: "158".into(),
+        estimate_peers: "86".into(),
+        known: "76".into(),
+        peer_status: "Загрузка идёт · группа пиров №2".into(),
+        peer_sources: "Трекер  38   ·   DHT  21   ·   PEX за сеанс  7".into(),
+        ..first
+    };
+    app.get_rows().set_row_data(0, active.clone());
+    app.set_current(active.clone());
+    app.set_tab(2);
+    // Synthetic labels only. No addresses, tracker URLs or credentials.
+    let clients = ["Transmission 4.0", "qBittorrent 5.0", "Deluge 2.1"];
+    app.set_lines(view::model(
+        (0..7)
+            .map(|i| Line {
+                name: format!("Пир {:02}    {}", i + 1, clients[i % clients.len()]).into(),
+                value: format!("↓ {} МБ     ↑ {} КБ", 112 - i, 674 - i * 8).into(),
+                ..Default::default()
+            })
+            .collect(),
+    ));
+    // Resize at the full window size so the splitter stays clear of the
+    // sidebar's minimum height, which depends on system font metrics.
+    app.window().take_snapshot()?;
+    drag(app, 550., 538.);
+    capture(app, "peers")?;
+    drag(app, 538., 610.); // Clamp the details panel to its 155 px minimum.
+
+    prefs.theme = 2;
+    app.set_prefs(prefs);
+    app.window().set_size(LogicalSize::new(930., 600.));
+    let waiting = Row {
+        seeds: "0 (—)".into(),
+        peers: "0 (—)".into(),
+        live_seeds: "0".into(),
+        live_peers: "0".into(),
+        estimate_seeds: "—".into(),
+        estimate_peers: "—".into(),
+        known: "12".into(),
+        peer_status: "Связь потеряна · новая попытка через 8 с".into(),
+        peer_sources: "Трекер  ошибка   ·   DHT  0   ·   PEX за сеанс  3   ·   Исключено  2".into(),
+        down: "0 Б/с".into(),
+        up: "—".into(),
+        eta: "—".into(),
+        ..active
+    };
+    app.get_rows().set_row_data(0, waiting.clone());
+    app.set_current(waiting);
+    app.set_down("0 Б/с".into());
+    app.set_up("3,9 МБ/с".into());
+    app.set_lines(view::model(vec![Line {
+        name: "Нет подключённых пиров".into(),
+        ..Default::default()
+    }]));
+    capture(app, "peers-compact")
 }
 
 fn network_controls(
@@ -453,7 +531,7 @@ fn network_controls(
     capture(app, "add-shardis")?;
     magnet_without_sources(app, rx)?;
     app.invoke_cancel();
-    app.set_magnet("".into());
+    assert!(app.get_magnet().is_empty());
     app.set_running_engine(EngineChoice::Libtorrent);
     Ok(())
 }

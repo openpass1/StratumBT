@@ -1,6 +1,6 @@
 mod backend;
 use backend::{Backend, Running};
-pub use backend::{Peer, Phase, Snapshot};
+pub use backend::{Peer, Phase, Snapshot, Sources};
 mod integrity;
 mod shardis;
 use std::{

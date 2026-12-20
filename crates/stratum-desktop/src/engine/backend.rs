@@ -32,6 +32,22 @@ pub enum Phase {
     Live,
 }
 
+/// Counters for one Shardis run. Tracker and DHT counts come from their
+/// last successful replies. A later failure leaves those counts intact.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sources {
+    pub connecting: u32,
+    pub quarantined: u32,
+    pub groups: u32,
+    /// Seconds until another attempt, zero while awaiting new candidates.
+    pub retry_in: Option<u64>,
+    pub tracker: Option<u32>,
+    pub dht: Option<u32>,
+    pub pex: u32,
+    pub tracker_failed: bool,
+    pub dht_failed: bool,
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     pub phase: Phase,
@@ -44,9 +60,13 @@ pub struct Snapshot {
     pub seeds: u32,
     pub peers: u32,
     pub discovered: u32,
+    pub sources: Option<Sources>,
+    /// Connections sampled together with the counts, if provided by the engine.
+    pub peer_rows: Option<Vec<Peer>>,
     pub totals: Totals,
 }
 
+#[derive(Clone)]
 pub struct Peer {
     pub address: String,
     pub client: String,
@@ -137,6 +157,23 @@ impl Backend {
     }
 }
 
+fn rqbit_peers(stats: &librqbit::TorrentStats) -> (u32, u32, u32) {
+    let Some(live) = &stats.live else {
+        return (0, 0, 0);
+    };
+    let p = &live.snapshot.peer_stats;
+    let seeds = p.live_seeders.min(p.live);
+    // librqbit 9.1 keeps each address in one of these five states. Its
+    // cumulative seen counter includes reinsertions after backoff expires.
+    let discovered = p
+        .queued
+        .saturating_add(p.connecting)
+        .saturating_add(p.live)
+        .saturating_add(p.dead)
+        .saturating_add(p.not_needed);
+    (seeds, p.live - seeds, discovered)
+}
+
 impl Running {
     pub async fn stop(&self) -> Result<()> {
         match self {
@@ -167,9 +204,7 @@ impl Running {
                         bail!("{}", s.error.unwrap_or_else(|| "Ошибка librqbit".into()))
                     }
                 };
-                let peers = s.live.as_ref().map(|l| &l.snapshot.peer_stats);
-                let connected = peers.map_or(0, |p| p.live);
-                let seeds = peers.map_or(0, |p| p.live_seeders).min(connected);
+                let (seeds, peers, discovered) = rqbit_peers(&s);
                 Ok(Snapshot {
                     phase,
                     finished: s.finished,
@@ -179,8 +214,10 @@ impl Running {
                     download_bps: s.live.as_ref().map_or(0, |l| l.download_speed.as_bytes()),
                     upload_bps: s.live.as_ref().map_or(0, |l| l.upload_speed.as_bytes()),
                     seeds,
-                    peers: connected - seeds,
-                    discovered: peers.map_or(0, |p| p.seen),
+                    peers,
+                    discovered,
+                    sources: None,
+                    peer_rows: None,
                     totals: Totals::default(),
                 })
             }
@@ -203,6 +240,8 @@ impl Running {
                     seeds: s.seeds,
                     peers: s.peers,
                     discovered: s.discovered,
+                    sources: None,
+                    peer_rows: None,
                     totals: Totals {
                         seeds: s.total_seeds,
                         peers: s.total_peers,
@@ -252,4 +291,31 @@ impl Running {
                 .collect()),
         }
     }
+}
+
+#[test]
+fn rqbit_counts_current_addresses_once_across_peer_states() {
+    let mut stats = librqbit::TorrentStats {
+        state: TorrentStatsState::Live,
+        file_progress: vec![],
+        error: None,
+        progress_bytes: 0,
+        uploaded_bytes: 0,
+        total_bytes: 1,
+        finished: false,
+        live: Some(Default::default()),
+    };
+    let p = &mut stats.live.as_mut().unwrap().snapshot.peer_stats;
+    p.queued = 2;
+    p.connecting = 3;
+    p.live = 5;
+    p.live_seeders = 4;
+    p.dead = 7;
+    p.not_needed = 11;
+    p.seen = 35;
+    assert_eq!(rqbit_peers(&stats), (4, 1, 28));
+    stats.live.as_mut().unwrap().snapshot.peer_stats.queued = u32::MAX;
+    assert_eq!(rqbit_peers(&stats), (4, 1, u32::MAX));
+    stats.live = None;
+    assert_eq!(rqbit_peers(&stats), (0, 0, 0));
 }

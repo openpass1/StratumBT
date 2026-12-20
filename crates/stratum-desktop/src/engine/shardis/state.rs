@@ -18,7 +18,7 @@ use std::{
 };
 
 use super::{Peer, Phase, Snapshot};
-use crate::swarm::Totals;
+use crate::{engine::Sources, swarm::Totals};
 use shardis_engine::pieces::{BLOCK_SIZE, Block};
 
 /// All jobs draw from the same clock. A block can start when its predecessor's
@@ -66,12 +66,91 @@ impl Limits {
 struct Latest {
     stats: Snapshot,
     have: Vec<bool>,
-    sources: Vec<network::Peer>,
+    outgoing: Vec<network::Peer>,
     uploads: HashMap<SocketAddr, u64>,
     error: Option<String>,
     since: Instant,
     last_down: u64,
     last_up: u64,
+}
+
+impl Latest {
+    fn connected(&self) -> Vec<Peer> {
+        self.outgoing
+            .iter()
+            .filter(|s| s.connected)
+            .map(|p| Peer {
+                address: p.address.to_string(),
+                client: String::new(),
+                downloaded: p.received,
+                uploaded: 0,
+            })
+            .chain(self.uploads.iter().map(|(addr, &uploaded)| Peer {
+                address: addr.to_string(),
+                client: String::new(),
+                downloaded: 0,
+                uploaded,
+            }))
+            .collect()
+    }
+}
+
+pub(super) enum Discovery {
+    Tracker,
+    Dht,
+}
+
+// Keep address rotation, quarantine and discovery reports under one lock.
+// The pool never takes the snapshot lock and never waits on the network.
+#[derive(Default)]
+struct Pool {
+    addresses: Vec<SocketAddr>,
+    quarantine: HashMap<SocketAddr, Instant>,
+    sources: Sources,
+    retry_at: Option<Instant>,
+}
+
+impl Pool {
+    fn remember(&mut self, scope: Scope, addrs: &[SocketAddr], refresh: bool) {
+        for &addr in addrs {
+            if !scope.allows(addr) {
+                continue;
+            }
+            if let Some(previous) = self
+                .addresses
+                .iter_mut()
+                .find(|old| **old == addr || (scope == Scope::Public && old.ip() == addr.ip()))
+            {
+                // A tracker or DHT can report a restarted peer's new port.
+                // A late handshake from an earlier group must not undo it.
+                if refresh {
+                    *previous = addr;
+                }
+                continue;
+            }
+            if self.addresses.len() == 256 {
+                self.addresses.remove(0);
+            }
+            self.addresses.push(addr);
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> Sources {
+        let quarantined = self
+            .addresses
+            .iter()
+            .filter(|&addr| self.quarantine.get(addr).is_some_and(|until| *until > now))
+            .count() as u32;
+        let retry_in = self.retry_at.map(|due| {
+            let left = due.saturating_duration_since(now);
+            left.as_secs() + u64::from(left.subsec_nanos() != 0)
+        });
+        Sources {
+            quarantined,
+            retry_in,
+            ..self.sources
+        }
+    }
 }
 
 pub(super) struct State {
@@ -85,8 +164,7 @@ pub(super) struct State {
     pub left: AtomicU64,
     pub activity: AtomicBool,
     scope: Scope,
-    candidates: Mutex<Vec<SocketAddr>>,
-    quarantine: Mutex<HashMap<SocketAddr, Instant>>,
+    pool: Mutex<Pool>,
     // The engine caps each piece at 4 MiB or 256 blocks. Count a block
     // towards the idle deadline at most once across corrupt retries.
     received: Mutex<HashMap<u32, [u64; 4]>>,
@@ -105,8 +183,7 @@ impl State {
             left: length.into(),
             activity: false.into(),
             scope,
-            candidates: Mutex::default(),
-            quarantine: Mutex::default(),
+            pool: Mutex::default(),
             received: Mutex::default(),
             limits,
             latest: Mutex::new(Latest {
@@ -121,10 +198,12 @@ impl State {
                     seeds: 0,
                     peers: 0,
                     discovered: 0,
+                    sources: None,
+                    peer_rows: None,
                     totals: Totals::default(),
                 },
                 have: vec![],
-                sources: vec![],
+                outgoing: vec![],
                 uploads: HashMap::new(),
                 error: None,
                 since: Instant::now(),
@@ -159,43 +238,31 @@ impl State {
         }
         last.stats.uploaded_bytes = up;
         last.stats.seeds = last
-            .sources
+            .outgoing
             .iter()
             .filter(|p| p.connected && p.seed)
             .count() as u32;
         last.stats.peers = (last
-            .sources
+            .outgoing
             .iter()
             .filter(|p| p.connected && !p.seed)
             .count()
             + last.uploads.len()) as u32;
-        last.stats.discovered = last
-            .stats
-            .discovered
-            .max(last.stats.seeds + last.stats.peers);
-        Ok(last.stats.clone())
+        let mut stats = last.stats.clone();
+        stats.peer_rows = Some(last.connected());
+        let pool = self.pool.lock().unwrap();
+        stats.discovered = pool.addresses.len() as u32;
+        stats.sources = Some(Sources {
+            connecting: last.outgoing.iter().filter(|p| p.connecting).count() as u32,
+            ..pool.snapshot(Instant::now())
+        });
+        Ok(stats)
     }
     pub fn pieces(&self) -> Vec<bool> {
         self.latest.lock().unwrap().have.clone()
     }
     pub fn connected(&self) -> Vec<Peer> {
-        let last = self.latest.lock().unwrap();
-        last.sources
-            .iter()
-            .filter(|s| s.connected)
-            .map(|p| Peer {
-                address: p.address.to_string(),
-                client: String::new(),
-                downloaded: p.received,
-                uploaded: 0,
-            })
-            .chain(last.uploads.iter().map(|(addr, &uploaded)| Peer {
-                address: addr.to_string(),
-                client: String::new(),
-                downloaded: 0,
-                uploaded,
-            }))
-            .collect()
+        self.latest.lock().unwrap().connected()
     }
     pub fn totals(&self, totals: Totals) {
         self.latest.lock().unwrap().stats.totals = totals;
@@ -230,42 +297,34 @@ impl State {
         }
     }
     pub fn extend(&self, addrs: &[SocketAddr]) {
-        self.remember(addrs, true);
+        self.pool.lock().unwrap().remember(self.scope, addrs, true);
     }
-    fn remember(&self, addrs: &[SocketAddr], refresh: bool) {
-        let mut candidates = self.candidates.lock().unwrap();
-        for &addr in addrs {
-            if !self.scope.allows(addr) {
-                continue;
-            }
-            if let Some(previous) = candidates
-                .iter_mut()
-                .find(|old| **old == addr || (self.scope == Scope::Public && old.ip() == addr.ip()))
-            {
-                // A tracker or DHT can report a restarted peer's new port.
-                // A late handshake from an earlier group must not undo it.
-                if refresh {
-                    *previous = addr;
-                }
-                continue;
-            }
-            if candidates.len() == 256 {
-                candidates.remove(0);
-            }
-            candidates.push(addr);
+
+    pub fn discovery(&self, source: Discovery, peers: Option<&[SocketAddr]>) {
+        let mut pool = self.pool.lock().unwrap();
+        let sources = &mut pool.sources;
+        let (count, failed) = match source {
+            Discovery::Tracker => (&mut sources.tracker, &mut sources.tracker_failed),
+            Discovery::Dht => (&mut sources.dht, &mut sources.dht_failed),
+        };
+        *failed = peers.is_none();
+        if let Some(peers) = peers {
+            *count = Some(u32::try_from(peers.len()).unwrap_or(u32::MAX));
+            pool.remember(self.scope, peers, true);
         }
-        self.latest.lock().unwrap().stats.discovered = candidates.len() as u32;
     }
     pub fn wait_candidates(&self) {
         while !self.stopped() {
-            let peers = self.candidates.lock().unwrap();
-            let mut bad = self.quarantine.lock().unwrap();
-            bad.retain(|_, until| *until > Instant::now());
-            if peers.iter().any(|a| !bad.contains_key(a)) {
+            let mut pool = self.pool.lock().unwrap();
+            pool.quarantine.retain(|_, until| *until > Instant::now());
+            if pool
+                .addresses
+                .iter()
+                .any(|a| !pool.quarantine.contains_key(a))
+            {
                 break;
             }
-            drop(bad);
-            drop(peers);
+            drop(pool);
             thread::sleep(Duration::from_millis(75));
         }
     }
@@ -297,41 +356,55 @@ impl State {
         }
     }
     pub fn sent(&self, addr: SocketAddr, bytes: u32) {
+        let mut latest = self.latest.lock().unwrap();
         self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
-        if let Some(sent) = self.latest.lock().unwrap().uploads.get_mut(&addr) {
+        if let Some(sent) = latest.uploads.get_mut(&addr) {
             *sent += u64::from(bytes);
         }
     }
 }
 
 impl Monitor for State {
+    fn group_started(&self) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.sources.groups = pool.sources.groups.saturating_add(1);
+        pool.retry_at = None;
+    }
+    fn pex_added(&self, count: usize) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.sources.pex = pool
+            .sources
+            .pex
+            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+    }
     fn candidates(&self) -> Vec<SocketAddr> {
-        let mut list = self.candidates.lock().unwrap();
-        let mut bad = self.quarantine.lock().unwrap();
-        bad.retain(|_, until| *until > Instant::now());
+        let mut pool = self.pool.lock().unwrap();
+        pool.quarantine.retain(|_, until| *until > Instant::now());
         let mut result = Vec::new();
         let mut count = 0;
-        for addr in list.iter() {
+        for addr in &pool.addresses {
             count += 1;
-            if !bad.contains_key(addr) {
+            if !pool.quarantine.contains_key(addr) {
                 result.push(*addr);
             }
             if result.len() == 8 {
                 break;
             }
         }
-        list.rotate_left(count);
+        pool.addresses.rotate_left(count);
         result
     }
     fn allows_candidate(&self, addr: SocketAddr) -> bool {
-        self.quarantine
+        self.pool
             .lock()
             .unwrap()
+            .quarantine
             .get(&addr)
             .is_none_or(|until| *until <= Instant::now())
     }
     fn corrupt(&self, source: SocketAddr) {
-        let mut bad = self.quarantine.lock().unwrap();
+        let mut pool = self.pool.lock().unwrap();
+        let bad = &mut pool.quarantine;
         if bad.len() >= 256
             && let Some(old) = bad.iter().min_by_key(|(_, time)| **time).map(|(&a, _)| a)
         {
@@ -340,15 +413,18 @@ impl Monitor for State {
         bad.insert(source, Instant::now() + Duration::from_secs(300));
     }
     fn retry_delay(&self, failures: u32) -> Option<Duration> {
-        Some(Duration::from_secs(
-            (1u64 << failures.saturating_sub(1).min(6)).min(60),
-        ))
+        let delay = Duration::from_secs((1u64 << failures.saturating_sub(1).min(6)).min(60));
+        self.pool.lock().unwrap().retry_at = Some(Instant::now() + delay);
+        Some(delay)
     }
     fn peer_connected(&self, address: SocketAddr) {
-        self.remember(&[address], false);
+        self.pool
+            .lock()
+            .unwrap()
+            .remember(self.scope, &[address], false);
     }
     fn peers(&self, peers: &[network::Peer]) {
-        self.latest.lock().unwrap().sources = peers.to_vec();
+        self.latest.lock().unwrap().outgoing = peers.to_vec();
     }
     fn can_request(&self) -> bool {
         self.limits.down.lock().unwrap().wait().is_zero()
@@ -405,13 +481,145 @@ fn fresh_discovery_replaces_exhausted_candidates_with_a_bounded_pool() {
     let list = (1..=270)
         .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
         .collect::<Vec<_>>();
+    state.corrupt(list[0]);
     state.extend(&list);
-    assert_eq!(state.snapshot().unwrap().discovered, 256);
+    let stats = state.snapshot().unwrap();
+    assert_eq!(stats.discovered, 256);
+    assert_eq!(stats.sources.unwrap().quarantined, 0);
     let mut peers = Vec::new();
     for _ in 0..32 {
         peers.extend(state.candidates());
     }
     assert_eq!(peers, &list[14..]);
+}
+
+#[test]
+fn source_reports_preserve_the_last_success_and_deduplicate_the_pool() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let first = SocketAddr::from(([127, 0, 0, 1], 8080));
+    let second = SocketAddr::from(([127, 0, 0, 1], 8081));
+    let sources = || state.snapshot().unwrap().sources.unwrap();
+    assert_eq!(sources(), Sources::default());
+    state.discovery(Discovery::Dht, None);
+    assert_eq!(sources().dht, None);
+    assert!(sources().dht_failed);
+    state.discovery(Discovery::Tracker, Some(&[first, second]));
+    state.discovery(Discovery::Dht, Some(&[first]));
+    state.discovery(Discovery::Tracker, None);
+    assert_eq!(state.snapshot().unwrap().discovered, 2);
+    assert_eq!(
+        sources(),
+        Sources {
+            tracker: Some(2),
+            tracker_failed: true,
+            dht: Some(1),
+            ..Default::default()
+        }
+    );
+    state.discovery(Discovery::Dht, None);
+    state.discovery(Discovery::Tracker, Some(&[]));
+    assert_eq!(
+        sources(),
+        Sources {
+            tracker: Some(0),
+            dht: Some(1),
+            dht_failed: true,
+            ..Default::default()
+        }
+    );
+    state.pex_added(2);
+    state.pex_added(3);
+    assert_eq!(sources().pex, 5);
+    state.pex_added(usize::MAX);
+    assert_eq!(sources().pex, u32::MAX);
+}
+
+#[test]
+fn source_snapshot_separates_connection_attempts_uploads_and_quarantine() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let peer = |port, connecting, connected| network::Peer {
+        address: SocketAddr::from(([127, 0, 0, 1], port)),
+        connecting,
+        connected,
+        seed: connected,
+        received: 0,
+    };
+    let pending = peer(8000, true, false);
+    let closed = peer(8001, false, false);
+    let seed = peer(8002, false, true);
+    state.group_started();
+    state.extend(&[seed.address]);
+    state.connect(SocketAddr::from(([127, 0, 0, 1], 8003)));
+    state.peers(&[pending, closed, seed]);
+    let stats = state.snapshot().unwrap();
+    assert_eq!((stats.discovered, stats.seeds, stats.peers), (1, 1, 1));
+    assert_eq!(stats.sources.unwrap().connecting, 1);
+    state.peers(&[]);
+    state.corrupt(seed.address);
+    state.corrupt(closed.address);
+    let sources = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!((sources.connecting, sources.quarantined), (0, 1));
+    let mut pool = state.pool.lock().unwrap();
+    pool.quarantine.insert(seed.address, Instant::now());
+    drop(pool);
+    assert_eq!(state.snapshot().unwrap().sources.unwrap().quarantined, 0);
+    assert_eq!(state.candidates(), [seed.address]);
+}
+
+#[test]
+fn peer_rows_stay_consistent_with_the_tick_that_counted_them() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let seed = network::Peer {
+        address: SocketAddr::from(([127, 0, 0, 1], 8000)),
+        connecting: false,
+        connected: true,
+        seed: true,
+        received: 42,
+    };
+    let incoming = SocketAddr::from(([127, 0, 0, 1], 8001));
+    state.peers(&[seed]);
+    state.connect(incoming);
+    state.sent(incoming, 17);
+    let tick = state.snapshot().unwrap();
+
+    // Both connections disappear between the tick and the UI reading it.
+    state.peers(&[]);
+    state.disconnect(incoming);
+    assert!(state.connected().is_empty());
+    let rows = tick.peer_rows.unwrap();
+    assert_eq!(rows.len(), (tick.seeds + tick.peers) as usize);
+    assert_eq!(rows[0].address, seed.address.to_string());
+    assert_eq!(rows[0].downloaded, 42);
+    assert_eq!(rows[1].address, incoming.to_string());
+    assert_eq!(rows[1].uploaded, 17);
+    let next = state.snapshot().unwrap();
+    assert_eq!((next.seeds, next.peers), (0, 0));
+    assert!(next.peer_rows.unwrap().is_empty());
+}
+
+#[test]
+fn retry_counter_rounds_up_then_waits_at_zero_until_the_next_group() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    state.group_started();
+    assert_eq!(state.snapshot().unwrap().sources.unwrap().groups, 1);
+    assert_eq!(state.retry_delay(2), Some(Duration::from_secs(2)));
+    {
+        let pool = state.pool.lock().unwrap();
+        let due = pool.retry_at.unwrap();
+        for (millis, expected) in [(1001, 2), (1000, 1), (1, 1), (0, 0)] {
+            assert_eq!(
+                pool.snapshot(due - Duration::from_millis(millis)).retry_in,
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            pool.snapshot(due + Duration::from_secs(1)).retry_in,
+            Some(0)
+        );
+    }
+    state.group_started();
+    let sources = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!((sources.groups, sources.retry_in), (2, None));
 }
 
 #[test]
