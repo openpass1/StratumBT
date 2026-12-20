@@ -44,6 +44,13 @@ jobs:
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo
+      - run: cargo +stable run --locked --release -p shardis-engine --example discovery_demo
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-Discovery-Lab-Windows-x64
+          path: target/release/examples/discovery_demo.exe
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@v6
         with:
           name: Shardis-Engine-Lab-Windows-x64
