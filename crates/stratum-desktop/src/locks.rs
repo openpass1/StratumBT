@@ -36,3 +36,15 @@ pub fn users(path: &Path) -> Result<Vec<String>> {
 pub fn users(_path: &Path) -> Result<Vec<String>> {
     anyhow::bail!("Проверка доступна только в Windows")
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_recognizes_the_running_test_executable() -> Result<()> {
+    let own_pid = format!("PID {}", std::process::id());
+    let owners = users(&std::env::current_exe()?)?;
+    assert!(
+        owners.iter().any(|owner| owner.ends_with(&own_pid)),
+        "{owners:?}"
+    );
+    Ok(())
+}

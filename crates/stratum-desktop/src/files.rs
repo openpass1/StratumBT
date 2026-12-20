@@ -27,6 +27,12 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
+    pub(crate) fn update_after_write(&mut self, metadata: &fs::Metadata) -> Result<()> {
+        self.size = metadata.len();
+        self.modified = metadata.modified()?;
+        Ok(())
+    }
+
     pub(crate) fn same_file(&self, other: &Self) -> bool {
         self.identity == other.identity && self.created == other.created
     }

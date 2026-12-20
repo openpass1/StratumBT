@@ -274,3 +274,18 @@ fn desktop_views() -> Result<()> {
     app.hide()?;
     Ok(())
 }
+
+#[test]
+fn previous_queue_keeps_its_absolute_cache_paths() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let old = home.path().join("StratumBiT");
+    assert_eq!(profile_dir(home.path()), home.path().join("Shardis"));
+    std::fs::create_dir(&old)?;
+    stratum_core::Queue::open(old.join("queue.sqlite"))?;
+    assert_eq!(profile_dir(home.path()), old);
+    let s: stratum_core::Settings = serde_json::from_str(
+        r#"{"brand":"Sparsis","auto_start":false,"columns":[true,true,true,true,true,true,true,true,false]}"#,
+    )?;
+    assert!(!s.auto_start);
+    Ok(())
+}

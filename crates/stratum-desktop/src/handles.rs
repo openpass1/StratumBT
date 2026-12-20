@@ -39,8 +39,8 @@ impl Slot {
         let reader = File::open(&self.path)?;
         let current = read_stamp(&self.path, &reader.metadata()?, Some(&reader))?;
         ensure!(
-            self.expected.same_file(&current),
-            "Файл раздачи был заменён"
+            self.expected == current,
+            "Файл раздачи изменён после проверки"
         );
         reader.pread_exact(offset, buf)
     }
@@ -57,9 +57,16 @@ impl Handles {
         let mut slots = self.0.write().unwrap();
         for (i, slot) in slots.iter_mut().enumerate() {
             if let Some(slot) = slot
+                && slot.writer.is_some()
                 && (finished || progress.get(i) == Some(&slot.size))
             {
+                // Windows commits the final last-write timestamp on close.
+                // Keep the original file ID, but record its verified length
+                // and timestamp to reject in-place edits on subsequent reads.
                 slot.writer = None;
+                if let Ok(metadata) = slot.path.metadata() {
+                    let _ = slot.expected.update_after_write(&metadata);
+                }
             }
         }
     }
