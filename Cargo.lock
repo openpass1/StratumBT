@@ -3230,8 +3230,6 @@ dependencies = [
 [[package]]
 name = "librqbit-tracker-comms"
 version = "9.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3753f7f7a0dd00cf9fb088d2ba203c7e4df93028f922b5da5ac42e14cdf9b2e7"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4881,6 +4879,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "restart-manager"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df6cd7dcc3aaa8e2cf3486c1dd731bcbcebf8d18975d06b10faa10249e0cc428"
+dependencies = [
+ "bitflags 2.13.2",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "resvg"
 version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5058,7 +5067,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5413,6 +5422,36 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest",
+]
+
+[[package]]
+name = "shardis"
+version = "0.2.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "dirs",
+ "fs2",
+ "i-slint-backend-testing",
+ "librqbit",
+ "librqbit-tracker-comms",
+ "png",
+ "reqwest",
+ "restart-manager",
+ "resvg",
+ "rfd",
+ "self-replace",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "slint",
+ "slint-build",
+ "stratum-core",
+ "tempfile",
+ "tokio",
+ "winapi-util",
+ "winresource",
 ]
 
 [[package]]
@@ -5788,39 +5827,13 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stratum-core"
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "stratumbit"
-version = "0.2.0-alpha.2"
-dependencies = [
- "anyhow",
- "arboard",
- "dirs",
- "fs2",
- "i-slint-backend-testing",
- "librqbit",
- "png",
- "reqwest",
- "rfd",
- "self-replace",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "slint",
- "slint-build",
- "stratum-core",
- "tempfile",
- "tokio",
- "winapi-util",
 ]
 
 [[package]]
@@ -7160,15 +7173,6 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
@@ -7317,6 +7321,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]

@@ -2,49 +2,10 @@ use super::*;
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
 use slint::LogicalSize;
 
-// Render the same assets Slint uses for the window and tray, at actual UI sizes.
-slint::slint! {
-    #[edition = "1.19"]
-    export component Marks inherits Window {
-        width: 940px; height: 282px;
-        default-font-family: "Segoe UI";
-        background: #f3f6fb;
-        for i in 2: sample := Rectangle {
-            x: i * 470px; width: 470px;
-            property <image> mark: i == 0 ? @image-url("../ui/icons/sparsis.svg") : @image-url("../ui/icons/shardis.svg");
-            property <image> small: i == 0 ? @image-url("../ui/icons/sparsis-small.svg") : mark;
-            property <image> tray: i == 0 ? @image-url("../ui/icons/sparsis-tray.svg") : mark;
-            property <string> name: i == 0 ? "Sparsis" : "Shardis";
-            Image { x: 42px; y: 33px; width: 116px; height: 116px; source: parent.mark; }
-            Text { x: 183px; y: 49px; text: parent.name; font-size: 41px; font-weight: 700; letter-spacing: -1px; color: #172541; }
-            Text { x: 185px; y: 108px; text: i == 0 ? "Распределённая сеть" : "Целое из фрагментов"; font-size: 16px; color: #506583; }
-            Rectangle {
-                height: 100px; y: 182px; background: #101933;
-                HorizontalLayout {
-                    padding-left: 46px; padding-right: 51px; spacing: 12px; cross-axis-alignment: center;
-                    Image { width: 34px; height: 34px; source: sample.small; }
-                    Text { text: sample.name; color: #eef4ff; font-size: 23px; font-weight: 700; letter-spacing: -0.5px; horizontal-stretch: 1; }
-                    Image { width: 24px; height: 24px; source: sample.small; }
-                    Text { text: "24"; font-size: 12px; color: #a4b7da; }
-                    Rectangle { width: 4px; }
-                    Image { width: 16px; height: 16px; source: sample.tray; }
-                    Text { text: "16"; font-size: 12px; color: #a4b7da; }
-                }
-            }
-        }
-        Rectangle { width: 1px; x: 470px; height: 182px; background: #d7e0f0; }
-        Rectangle { width: 1px; x: 470px; height: 100px; y: 182px; background: #293855; }
-    }
-}
-
 fn capture(app: &impl ComponentHandle, name: &str) -> Result<()> {
     slint::platform::update_timers_and_animations();
     let buffer = app.window().take_snapshot()?;
-    if name == "identities" {
-        assert_eq!((buffer.width(), buffer.height()), (940, 282));
-    } else {
-        assert!(buffer.width() >= 930 && buffer.height() >= 600);
-    }
+    assert!(buffer.width() >= 930 && buffer.height() >= 600);
     if let Some(directory) = std::env::var_os("STRATUM_SCREENSHOTS") {
         let path = std::path::Path::new(&directory).join(format!("{name}.png"));
         let mut png = png::Encoder::new(
@@ -88,10 +49,6 @@ fn desktop_views() -> Result<()> {
         threading: false,
     })))
     .unwrap();
-    let marks = Marks::new()?;
-    marks.show()?;
-    capture(&marks, "identities")?;
-    marks.hide()?;
     let app = App::new()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx);
@@ -151,8 +108,8 @@ fn desktop_views() -> Result<()> {
                 .into(),
             path: prefs.folder.clone(),
             note: "Папка загрузки   ·   C:\\Downloads".into(),
-            seeds: ["12", "—", "—", "—", "—", "0", "0", "—"][i].into(),
-            peers: ["32", "—", "—", "—", "—", "9", "5", "—"][i].into(),
+            seeds: ["12 (158)", "—", "—", "—", "—", "0 (94)", "0 (27)", "—"][i].into(),
+            peers: ["32 (86)", "—", "—", "—", "—", "9 (23)", "5 (—)", "—"][i].into(),
             file_count: 2,
             magnet: "magnet:?xt=urn:btih:example".into(),
             stop: true,
@@ -194,18 +151,10 @@ fn desktop_views() -> Result<()> {
     app.set_summary("Активных загрузок   1 из 1".into());
     capture(&app, "light")?;
     let first = app.get_current();
-    prefs.brand = 1;
-    app.set_prefs(prefs.clone());
-    capture(&app, "sparsis")?;
     click(&app, 65., 41.);
     assert_eq!(app.get_modal(), 7);
-    capture(&app, "brands")?;
-    click(&app, 810., 431.);
-    assert!(matches!(rx.try_recv(), Ok(Command::Brand(2))));
+    capture(&app, "about")?;
     app.invoke_cancel();
-    prefs.brand = 2;
-    app.set_prefs(prefs.clone());
-    capture(&app, "shardis")?;
     right(&app, 353., 198.);
     assert_eq!(app.get_menu(), 1);
     assert_eq!(app.get_current().key.as_str(), "1");
@@ -255,7 +204,16 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_menu(), 2);
     capture(&app, "files-menu")?;
     assert!(!delete_shortcut(&app, ModifiersState::empty()));
-    app.set_menu(0);
+    click(&app, 430., 654.);
+    assert_eq!(app.get_modal(), 9);
+    assert!(
+        matches!(rx.try_recv(),Ok(Command::Locks(path,1)) if path.to_string_lossy()==r"C:\Downloads\ubuntu.iso")
+    );
+    assert!(app.get_scanning());
+    app.set_scanning(false);
+    app.set_lock_users(view::model(vec!["Проводник   ·   PID 4820".into()]));
+    capture(&app, "locks")?;
+    app.invoke_cancel();
     app.set_tab(0);
     click(&app, 419., 42.);
     assert!(matches!(rx.try_recv(),Ok(Command::Queue(Input::Stop(key))) if key=="0"));
@@ -264,15 +222,10 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_draft().limit, 1);
     capture(&app, "settings")?;
     app.invoke_cancel();
-    prefs.brand = 1;
     prefs.theme = 2;
     app.set_prefs(prefs);
     app.window().set_size(LogicalSize::new(982., 650.));
     capture(&app, "dark")?;
-    prefs = app.get_prefs();
-    prefs.brand = 2;
-    app.set_prefs(prefs);
-    capture(&app, "shardis-dark")?;
     click(&app, 99., 620.);
     assert_eq!(app.get_modal(), 5);
     app.set_update_text("Новых сборок для этого канала нет.".into());

@@ -88,18 +88,18 @@ component Columns inherits Rectangle {
     property <color> tone: item.state == 3 ? Colors.green : item.state == 5 ? Colors.red : item.state == 1 ? Colors.ink : Colors.muted;
     if root.selected: Rectangle { x: 0; width: 3px; height: 29px; border-radius: 2px; background: Colors.ink; }
     HorizontalLayout { x: 0; y: 0; width: root.width; height: root.height;
-        padding-left: 10px; padding-right: 10px; spacing: root.width < 810px ? 7px : 10px;
+        padding-left: 10px; padding-right: 10px; spacing: root.width < 900px ? 6px : 9px;
         HorizontalLayout {
             spacing: 8px; horizontal-stretch: 1;
-            if !root.header && root.width >= 720px: Hint { text: root.index + 1; width: 18px; }
+            if !root.header && root.width >= 795px: Hint { text: root.index + 1; width: 18px; }
             if root.header: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/columns.svg"); width: 15px; height: 15px; }
             if !root.header: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/torrent.svg"); colorize: root.tone; width: 16px; height: 16px; }
             Label { horizontal-stretch: 1; text: root.header ? "Название" : root.item.name; color: root.header ? Colors.muted : Colors.text; font-size: root.header ? 12px : 13px; font-weight: root.selected ? 600 : 400; }
         }
-        if root.columns[0] && root.width >= 640px: Hint { width: 60px; text: root.header ? "Размер" : root.item.size; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: right; }
+        if root.columns[0] && root.width >= 702px: Hint { width: 60px; text: root.header ? "Размер" : root.item.size; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: right; }
         if root.columns[8]: Hint { width: 63px; text: root.header ? "Скачано" : root.item.downloaded; horizontal-alignment: right; }
         if root.columns[1]: Rectangle {
-            width: clamp(root.width * 0.145, 90px, 206px);
+            width: clamp(root.width * 0.128, 90px, 206px);
             if root.header: Hint { text: "Прогресс"; }
             if !root.header: HorizontalLayout {
                 spacing: 4px;
@@ -116,11 +116,11 @@ component Columns inherits Rectangle {
                 status-label := Hint { text: root.item.status; font-weight: 500; color: root.tone; horizontal-alignment: center; }
             }
         }
-        if root.columns[6]: Hint { width: 36px; text: root.header ? "Сиды" : root.item.seeds; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
-        if root.columns[7]: Hint { width: 36px; text: root.header ? "Пиры" : root.item.peers; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
+        if root.columns[6]: Hint { width: 70px; text: root.header ? "Сиды" : root.item.seeds; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
+        if root.columns[7]: Hint { width: 70px; text: root.header ? "Пиры" : root.item.peers; color: root.header ? Colors.muted : Colors.text; horizontal-alignment: center; }
         if root.columns[3]: Hint { width: 76px; text: root.header ? "Приём" : root.item.down; color: root.header || root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: right; }
-        if root.columns[4] && root.width >= (root.columns[8] ? 792px : 710px): Hint { width: 76px; text: root.header ? "Отдача" : root.item.up; color: root.header || root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
-        if root.columns[5] && root.width >= (root.columns[8] ? 924px : 846px): Hint { width: 76px; text: root.header ? "Осталось" : root.item.eta; horizontal-alignment: right; }
+        if root.columns[4] && root.width >= (root.columns[8] ? 834px : 746px): Hint { width: 76px; text: root.header ? "Отдача" : root.item.up; color: root.header || root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
+        if root.columns[5] && root.width >= (root.columns[8] ? 960px : 878px): Hint { width: 76px; text: root.header ? "Осталось" : root.item.eta; horizontal-alignment: right; }
     }
     area := TouchArea {
         mouse-cursor: root.header ? pointer : default;
@@ -194,6 +194,7 @@ export component Inspector inherits Panel {
                 Hint { text: entry.name; }
                 Label { text: entry.value; horizontal-alignment: right; font-weight: 600; }
             }
+            Hint { text: "Подключены (по трекерам)"; font-size: 11px; }
             Rule {}
             Hint { text: "Папка загрузки"; }
             Label { text: root.item.path; wrap: char-wrap; max-height: 60px; }

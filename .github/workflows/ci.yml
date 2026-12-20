@@ -27,10 +27,10 @@ jobs:
       - run: cargo +stable test --locked --workspace --all-targets
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
-      - run: cargo +stable build --locked -p stratumbit
+      - run: cargo +stable build --locked -p shardis
       - uses: actions/upload-artifact@v6
         with:
-          name: StratumBiT-Windows-x64
-          path: target/debug/stratumbit.exe
+          name: Shardis-Windows-x64
+          path: target/debug/shardis.exe
           if-no-files-found: error
           retention-days: 14

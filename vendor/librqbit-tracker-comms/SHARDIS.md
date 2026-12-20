@@ -1,0 +1,3 @@
+This is the Apache-2.0 source of [librqbit-tracker-comms 9.1.0](https://crates.io/crates/librqbit-tracker-comms/9.1.0), upstream commit 4309d38769ef93f6ee4f01a1ab147009a197fa8f in ikatson/rqbit, crates/tracker_comms. The published crate includes the Cargo-normalized manifest.
+
+Shardis uses a local Cargo patch because the upstream public stream only yields peer addresses. The three changes in src/lib.rs, src/tracker_comms.rs and src/tracker_comms_http.rs forward optional counts from the existing HTTP and UDP announces. No additional tracker queries are sent. Remove the patch once librqbit exposes the same data.

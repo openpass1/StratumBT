@@ -1,11 +1,15 @@
 [workspace]
 members = ["crates/stratum-core", "crates/stratum-desktop"]
+exclude = ["vendor/librqbit-tracker-comms"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0-alpha.2"
+version = "0.2.0-alpha.3"
 edition = "2024"
 publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[patch.crates-io]
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

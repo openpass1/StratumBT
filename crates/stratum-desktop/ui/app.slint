@@ -1,5 +1,5 @@
 import { Context } from "menus.slint";
-import { Wordmark, BrandPicker } from "identity.slint";
+import { Wordmark } from "identity.slint";
 import { AboutSlint, ListView, LineEdit, CheckBox, ComboBox, SpinBox, Switch, Palette } from "std-widgets.slint";
 import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter } from "controls.slint";
 import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
@@ -9,13 +9,13 @@ export struct Choice { name: string, size: string, checked: bool, id: int }
 export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
     upload: int, folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
-    card: bool, preview: bool, automatic: bool, brand: int,
+    card: bool, preview: bool, automatic: bool,
 }
 
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
 export component App inherits Window {
-    title: logo.product; icon: logo.tray-mark;
+    title: logo.product; icon: logo.mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
     default-font-family: "Segoe UI"; default-font-size: 13px;
@@ -33,10 +33,12 @@ export component App inherits Window {
     in-out property <bool> pending-action;
     in property <string> conflict-root;
     in property <[string]> conflicts;
+    in-out property <bool> scanning;
+    in-out property <int> lock-request;
+    in-out property <string> lock-path;
+    in property <[string]> lock-users;
     callback row-action(string,Row,Line);
     callback column(int);
-    callback brand(int);
-    callback rebrand(image,string);
 
     function show-menu(kind:int, at-x:length, at-y:length) {
         anchor-x = at-x; anchor-y = at-y; menu = kind;
@@ -97,7 +99,7 @@ export component App inherits Window {
         Colors.accent = prefs.accent;
         Colors.motion = prefs.motion;
     }
-    changed prefs => { style(); rebrand(logo.tray-mark,logo.product); }
+    changed prefs => { style(); }
     init => { style(); }
     public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
     public function cancel() {
@@ -117,7 +119,7 @@ export component App inherits Window {
         padding: 11px; spacing: 9px;
         HorizontalLayout {
             height: 70px; spacing: 10px;
-            logo := Wordmark { width: 177px; padding-left: 8px; brand: root.prefs.brand; }
+            logo := Wordmark { width: 177px; padding-left: 8px; }
             Panel {
                 horizontal-stretch: 1;
                 HorizontalLayout {
@@ -202,7 +204,12 @@ export component App inherits Window {
             column(i) => { root.column(i); if i == -1 { root.menu = 0; } }
             choose(name) => {
                 if name == "remove" || name == "purge" { root.request-remove(root.menu-row,name == "purge"); }
-                else { root.row-action(name, root.menu-row, root.menu-file); root.menu = 0; }
+                else if name == "locks" {
+                    root.menu = 0;
+                    root.lock-path = root.menu-file.path;
+                    root.modal = 9;
+                    root.action("locks");
+                } else { root.row-action(name, root.menu-row, root.menu-file); root.menu = 0; }
             }
         }
     }
@@ -211,14 +218,14 @@ export component App inherits Window {
         TouchArea { clicked => { root.cancel(); } }
         Panel {
             width: 596px;
-            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 7 ? 460px : root.modal == 5 || root.modal == 8 ? 415px : root.modal == 6 ? 300px : 265px;
+            height: root.modal == 4 || root.modal == 3 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
                 padding: 23px; spacing: 15px;
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
+                        text: root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
                     Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating && !root.pending-action; clicked => { root.cancel(); } }
@@ -334,7 +341,7 @@ export component App inherits Window {
                         Switch { text: "Плавные переходы и живой индикатор загрузки"; checked: root.draft.motion; toggled => { root.draft.motion = self.checked; } }
                         Switch { text: "Показывать карту частей"; checked: root.draft.map; toggled => { root.draft.map = self.checked; } }
                         Switch { text: "Сворачивать в трей при закрытии окна"; checked: root.draft.tray; toggled => { root.draft.tray = self.checked; } }
-                        Action { label: "Логотип и название…"; has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
+                        Action { label: "О программе"; has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
                     }
                     Rectangle { vertical-stretch: 1; }
                     Rule {}
@@ -370,7 +377,7 @@ export component App inherits Window {
                     spacing: 9px;
                     HorizontalLayout {
                         height: 94px; alignment: center; cross-axis-alignment: center; spacing: 22px;
-                        Image { width: 90px; height: 90px; source: logo.detail-mark; }
+                        Image { width: 90px; height: 90px; source: logo.mark; }
                         VerticalLayout {
                             spacing: 4px; alignment: center;
                             Label { text: logo.product; font-size: 25px; letter-spacing: -0.5px; font-weight: 700; }
@@ -379,9 +386,24 @@ export component App inherits Window {
                         }
                     }
                     Rule {}
-                    Hint { text: "Варианты оформления   ·   Выбор сохранится сразу"; }
-                    BrandPicker { brand: root.prefs.brand; select(i) => { root.brand(i); } }
                     AboutSlint { height: 110px; }
+                }
+                if root.modal == 9: VerticalLayout {
+                    spacing: 12px;
+                    Label { text: root.lock-path; wrap: char-wrap; font-weight: 600; max-height: 56px; }
+                    Rule {}
+                    Hint { text: root.scanning ? "Проверяем открытые файлы…" : "По данным Windows Restart Manager"; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for owner in root.lock-users: Label { text: owner; height: 32px; }
+                    }
+                    Hint { text: "Если в списке есть Shardis, нажмите «Стоп» у раздачи. Если файл по-прежнему занят, проверьте его имя в «Мониторе ресурсов» на вкладке «ЦП»."; wrap: word-wrap; }
+                    Rule {}
+                    HorizontalLayout {
+                        alignment: end; spacing: 8px; height: 37px;
+                        Action { label: "Проверить снова"; glyph: @image-url("icons/refresh.svg"); width: 168px; enabled: !root.scanning; clicked => { root.action("locks"); } }
+                        Action { label: "Закрыть"; has-icon: false; primary: true; clicked => { root.cancel(); } }
+                    }
                 }
                 if root.modal == 8: VerticalLayout {
                     spacing: 10px;

@@ -2,9 +2,9 @@ use std::{collections::VecDeque, num::NonZeroU32, path::Path};
 
 use anyhow::{Result, ensure};
 use librqbit::{Api, TorrentStatsState};
+use shardis::engine::{Engine, now};
 use slint::{Model, ModelRc, SharedString, VecModel};
-use stratum_core::{Brand, Palette, Settings, Status, Theme, UpdateChannel};
-use stratumbit::engine::{Engine, now};
+use stratum_core::{Palette, Settings, Status, Theme, UpdateChannel};
 
 use crate::{App, Line, Options, Row, Sample};
 
@@ -33,7 +33,6 @@ pub fn prefs(s: &Settings) -> Options {
             Theme::Dark => 2,
         },
         accent: s.palette as i32,
-        brand: s.brand as i32,
         motion: s.animations,
         map: s.piece_map,
         card: s.show_card,
@@ -66,11 +65,6 @@ pub fn settings(p: Options) -> Result<Settings> {
             1 => Theme::Light,
             2 => Theme::Dark,
             _ => Theme::System,
-        },
-        brand: match p.brand {
-            1 => Brand::Sparsis,
-            2 => Brand::Shardis,
-            _ => Brand::Stratum,
         },
         palette: match p.accent {
             1 => Palette::Graphite,
@@ -160,6 +154,18 @@ fn line(name: impl Into<SharedString>, value: impl Into<SharedString>) -> Line {
     }
 }
 
+// Do not infer completion from addresses returned by DHT.
+fn member_count(active: Option<u32>, total: Option<u64>) -> SharedString {
+    match (active, total) {
+        (None, None) => "—".into(),
+        (Some(n), None) => format!("{n} (—)").into(),
+        (n, Some(total)) => {
+            let active = n.unwrap_or_default();
+            format!("{active} ({})", total.max(u64::from(active))).into()
+        }
+    }
+}
+
 impl View {
     fn snapshot(&mut self, engine: &Engine, sample: bool) -> Snapshot {
         let s = engine.queue.settings();
@@ -176,7 +182,7 @@ impl View {
             let status = entry.status();
             let meta = engine.meta.get(&t.key);
             let total = meta.map_or(0, |m| m.selected_size(&t.files));
-            let handle = entry.run_id().and_then(|id| engine.active.get(&id));
+            let handle = entry.run_id().and_then(|id| engine.handle(id));
             let stats = handle.map(|h| h.stats());
             let checking = stats.as_ref().is_some_and(|s| {
                 matches!(
@@ -192,6 +198,7 @@ impl View {
                 .map_or(0, |l| l.snapshot.peer_stats.live_seeders)
                 .min(connected);
             let peers = connected - seeds;
+            let totals = engine.totals(&t.key);
             down += d;
             up += u;
             let (state, label) = match status {
@@ -260,16 +267,8 @@ impl View {
                 },
                 path: path.into(),
                 note: note.into(),
-                seeds: if live.is_some() {
-                    seeds.to_string().into()
-                } else {
-                    "—".into()
-                },
-                peers: if live.is_some() {
-                    peers.to_string().into()
-                } else {
-                    "—".into()
-                },
+                seeds: member_count(live.map(|_| seeds), totals.seeds),
+                peers: member_count(live.map(|_| peers), totals.peers),
                 magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
                 file_count: meta.map_or(0, |m| {
                     if t.files.is_empty() {
@@ -304,7 +303,7 @@ impl View {
             lines.extend(engine.log.iter().map(|msg| line(msg.as_str(), "")));
         } else if let Some(entry) = entries.iter().find(|e| e.torrent().key == self.key) {
             let api = Api::new(engine.session.clone(), None);
-            let h = entry.run_id().and_then(|id| engine.active.get(&id));
+            let h = entry.run_id().and_then(|id| engine.handle(id));
             let t = entry.torrent();
             let meta = engine.meta.get(&self.key);
             match self.tab {
@@ -367,6 +366,23 @@ impl View {
                         }
                         lines.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
                     }
+                    let discovered = h
+                        .and_then(|h| h.stats().live)
+                        .map(|live| {
+                            format!(
+                                "Обнаружено адресов за сеанс   {}",
+                                live.snapshot.peer_stats.seen
+                            )
+                        })
+                        .unwrap_or_default();
+                    lines.insert(
+                        0,
+                        line(
+                            format!("Сиды   {}     Пиры   {}", current.seeds, current.peers),
+                            discovered,
+                        ),
+                    );
+                    lines.insert(1,line("Подключены (оценка по трекерам). Прочерк в скобках означает отсутствие данных.", ""));
                 }
                 3 => {
                     if let Some(m) = meta {
@@ -495,4 +511,13 @@ pub fn graph(history: ModelRc<Sample>, down: slint::Color, up: slint::Color) -> 
     }
     svg.push_str("</svg>");
     slint::Image::load_from_svg_data(svg.as_bytes()).unwrap_or_default()
+}
+
+#[test]
+fn active_and_estimated_counts_are_distinct() {
+    assert_eq!(member_count(Some(3), Some(120)).as_str(), "3 (120)");
+    assert_eq!(member_count(Some(3), Some(2)).as_str(), "3 (3)");
+    assert_eq!(member_count(Some(0), Some(0)).as_str(), "0 (0)");
+    assert_eq!(member_count(Some(2), None).as_str(), "2 (—)");
+    assert_eq!(member_count(None, None).as_str(), "—");
 }

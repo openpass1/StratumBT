@@ -30,12 +30,18 @@ fn bps(rate: Option<NonZeroU32>) -> Option<NonZeroU32> {
     rate.and_then(|n| NonZeroU32::new(n.get().saturating_mul(1024)))
 }
 
+struct Active {
+    handle: Arc<ManagedTorrent>,
+    handles: crate::handles::Handles,
+}
+
 pub struct Engine {
     pub queue: Queue,
     pub session: Arc<Session>,
     pub meta: HashMap<String, Arc<Meta>>,
-    pub active: HashMap<RunId, Arc<ManagedTorrent>>,
+    active: HashMap<RunId, Active>,
     pub log: VecDeque<String>,
+    swarms: crate::swarm::Swarms,
     peers: HashMap<String, Vec<SocketAddr>>,
     cache: PathBuf,
     pending: VecDeque<Input>,
@@ -58,6 +64,7 @@ impl Engine {
             cache,
             meta,
             active: HashMap::new(),
+            swarms: crate::swarm::Swarms::new(),
             peers: HashMap::new(),
             pending: VecDeque::new(),
             log: VecDeque::new(),
@@ -152,17 +159,21 @@ impl Engine {
         self.apply(Input::Forget(key)).await
     }
 
-    async fn start(&mut self, t: &Torrent) -> Result<Arc<ManagedTorrent>> {
+    pub fn handle(&self, run: RunId) -> Option<&Arc<ManagedTorrent>> {
+        self.active.get(&run).map(|a| &a.handle)
+    }
+
+    async fn start(&mut self, t: &Torrent) -> Result<Active> {
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
         let folder = t.directory.as_deref().context("Не указана папка")?;
-        let storage_factory = files::before_start(t, &meta)?;
+        let (storage_factory, handles) = files::before_start(t, &meta)?;
         self.meta.insert(t.key.clone(), Arc::new(meta));
         let options = AddTorrentOptions {
             // Gate network activity on the result of the local recheck.
             paused: true,
             overwrite: true,
-            storage_factory,
+            storage_factory: Some(storage_factory),
             output_folder: Some(folder.to_owned()),
             only_files: (!t.files.is_empty())
                 .then(|| t.files.iter().map(|&id| id as usize).collect()),
@@ -174,14 +185,17 @@ impl Engine {
             .add_torrent(AddTorrent::from_bytes(bytes), Some(options))
             .await?
         {
-            AddTorrentResponse::Added(_, handle) => Ok(handle),
+            AddTorrentResponse::Added(_, handle) => Ok(Active { handle, handles }),
             _ => anyhow::bail!("Движок уже обслуживает этот торрент"),
         }
     }
 
     async fn release(&mut self, run: RunId) -> Result<()> {
-        if let Some(handle) = self.active.get(&run) {
-            self.session.delete(handle.id().into(), false).await?;
+        if let Some(active) = self.active.get(&run) {
+            self.session
+                .delete(active.handle.id().into(), false)
+                .await?;
+            active.handles.close();
             self.active.remove(&run);
         }
         Ok(())
@@ -209,6 +223,7 @@ impl Engine {
         if let Some(t) = forgotten {
             let meta = self.meta.remove(&t.key);
             self.peers.remove(&t.key);
+            self.swarms.forget(&t.key);
             files::forget(&self.cache, &t, meta.as_deref());
         }
         self.effects(effects).await?;
@@ -263,11 +278,16 @@ impl Engine {
         Ok(())
     }
 
+    pub fn totals(&self, key: &str) -> crate::swarm::Totals {
+        self.swarms.totals(key)
+    }
+
     pub async fn tick(&mut self) -> Result<()> {
+        self.swarms.refresh(|key| self.meta.contains_key(key));
         self.drain().await?;
         let runs: Vec<_> = self.active.keys().copied().collect();
         for run in runs {
-            let Some(handle) = self.active.get(&run) else {
+            let Some(active) = self.active.get(&run) else {
                 continue;
             };
             let Some(entry) = self
@@ -278,7 +298,11 @@ impl Engine {
             else {
                 continue;
             };
+            let handle = &active.handle;
             let stats = handle.stats();
+            active
+                .handles
+                .finish_verified(stats.finished, &stats.file_progress);
             // Piece totals can include bytes from adjacent, skipped files.
             let ids = &entry.torrent().files;
             let downloaded = if ids.is_empty() || stats.file_progress.is_empty() {
@@ -350,6 +374,105 @@ mod tests {
             },
         )
         .await
+    }
+
+    fn assert_available(path: &Path) -> Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(path)
+                .context("Windows refused exclusive access to completed file")?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let path = path.canonicalize()?;
+            for fd in fs::read_dir("/proc/self/fd")? {
+                assert_ne!(
+                    fs::read_link(fd?.path()).ok().as_ref(),
+                    Some(&path),
+                    "a file handle survived"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // Build the fixture ourselves, verify it byte-for-byte, then ask Windows
+    // to run and delete it without stopping the torrent.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn launch_and_delete_during_seeding() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let source = home.path().join("seed");
+        let target = home.path().join("downloads");
+        fs::create_dir(&source)?;
+        fs::create_dir(&target)?;
+        fs::write(
+            source.join("fixture.rs"),
+            r#"fn main(){println!("test fixture");}"#,
+        )?;
+        let compiled = std::process::Command::new("rustc")
+            .current_dir(&source)
+            .args(["fixture.rs", "-o", "fixture.exe"])
+            .status()?;
+        ensure!(compiled.success(), "test fixture did not compile");
+        let exe = source.join("fixture.exe");
+        let bytes = fs::read(&exe)?;
+        let seed = local(&source).await?;
+        let (torrent, handle) = seed
+            .create_and_serve_torrent(&exe, CreateTorrentOptions::default())
+            .await?;
+        handle.wait_until_completed().await?;
+        let path = home.path().join("fixture.torrent");
+        fs::write(&path, torrent.as_bytes()?)?;
+        let session = local(&target).await?;
+        let preview = inspect(
+            session.clone(),
+            Source::File(path),
+            vec![seed.listen_addr().unwrap()],
+        )
+        .await?;
+        let mut engine = Engine::new(
+            Queue::open(home.path().join("queue.db"))?,
+            session.clone(),
+            home.path().join("profile/metadata"),
+        );
+        engine.add(&preview, &target, vec![0]).await?;
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                engine.tick().await?;
+                match engine.queue.entries()[0].status() {
+                    Status::Failed(e) => anyhow::bail!("transfer failed: {e}"),
+                    Status::Seeding => break,
+                    _ => tokio::time::sleep(Duration::from_millis(80)).await,
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        let copy = target.join("fixture.exe");
+        assert_available(&copy)?;
+        assert_eq!(fs::read(&copy)?, bytes);
+        let output = std::process::Command::new(&copy)
+            .current_dir(&target)
+            .output()?;
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "test fixture"
+        );
+        assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
+        fs::remove_file(&copy)?;
+        engine.tick().await?;
+        assert!(!copy.exists());
+        engine.remove(preview.meta.key.clone(), false).await?;
+        session.stop().await;
+        seed.stop().await;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -424,7 +547,43 @@ mod tests {
         let dest = target.join("seed").join("test.bin");
         assert_eq!(fs::read(&dest)?, data);
         assert_eq!(engine.queue.entries()[0].downloaded(), data.len() as u64);
+        assert_available(&dest)?;
+
+        // A third client can still get the file from us (including a boundary
+        // piece) after we have dropped all write handles.
+        let third_dir = home.path().join("third");
+        fs::create_dir(&third_dir)?;
+        let third = local(&third_dir).await?;
+        let mut downstream = Engine::new(
+            Queue::open(home.path().join("third.db"))?,
+            third.clone(),
+            home.path().join("third-profile/metadata"),
+        );
+        let mut downstream_preview = magnet;
+        downstream_preview.peers = vec![receiver.listen_addr().unwrap()];
+        downstream
+            .add(&downstream_preview, &third_dir, vec![id])
+            .await?;
+        loop {
+            downstream.tick().await?;
+            match downstream.queue.entries()[0].status() {
+                Status::Failed(e) => anyhow::bail!("on-demand seeding failed: {e}"),
+                Status::Seeding => break,
+                _ => tokio::time::sleep(Duration::from_millis(80)).await,
+            }
+        }
+        assert_eq!(fs::read(third_dir.join("seed/test.bin"))?, data);
+        assert!(
+            engine
+                .active
+                .values()
+                .any(|a| a.handle.stats().uploaded_bytes > 0)
+        );
+        downstream.remove(key.clone(), true).await?;
+        third.stop().await;
+        assert_available(&dest)?;
         engine.apply(Input::Stop(key.clone())).await?;
+        assert_available(&dest)?;
         drop(engine);
         let mut restored = Engine::new(Queue::open(&db)?, receiver.clone(), cache);
         restored.tick().await?;

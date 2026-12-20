@@ -19,19 +19,22 @@ jobs:
         shell: pwsh
         run: |
           $metadata = cargo +stable metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
-          $version = ($metadata.packages | Where-Object name -eq 'stratumbit').version
+          $version = ($metadata.packages | Where-Object name -eq 'shardis').version
           if (!$version -or $version.Contains('+') -or $env:GITHUB_REF_NAME -cne "v$version") {
             throw 'Tag must match v<Cargo version> without build metadata'
           }
           "VERSION=$version" >> $env:GITHUB_ENV
-      - run: cargo +stable build -p stratumbit --locked --release
+      - run: cargo +stable build -p shardis --locked --release
       - name: Prepare a draft for manual review and publication
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $asset = "StratumBiT-$env:VERSION-windows-x64.exe"
-          Copy-Item target/release/stratumbit.exe $asset
+          $asset = "Shardis-$env:VERSION-windows-x64.exe"
+          # Alpha 1 and 2 clients only recognize the original asset name.
+          $compat = "StratumBiT-$env:VERSION-windows-x64.exe"
+          Copy-Item target/release/shardis.exe $asset
+          Copy-Item target/release/shardis.exe $compat
           $flags = @('--draft', '--verify-tag', '--generate-notes')
           if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
-          gh release create $env:GITHUB_REF_NAME $asset @flags
+          gh release create $env:GITHUB_REF_NAME $asset $compat @flags

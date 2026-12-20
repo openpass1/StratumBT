@@ -1,34 +1,11 @@
-import { Label, Colors, Panel } from "controls.slint";
+import { Label } from "controls.slint";
 
 export component Wordmark inherits HorizontalLayout {
-    in property <int> brand;
-    in property <length> size: 33px;
-    // A dense network needs a different number of nodes at each size.
-    out property <image> mark: brand == 1 ? @image-url("icons/sparsis-small.svg") : brand == 2 ? @image-url("icons/shardis.svg") : @image-url("icons/stratum.svg");
-    out property <image> detail-mark: brand == 1 ? @image-url("icons/sparsis.svg") : mark;
-    out property <image> tray-mark: brand == 1 ? @image-url("icons/sparsis-tray.svg") : mark;
-    out property <string> product: brand == 1 ? "Sparsis" : brand == 2 ? "Shardis" : "StratumBiT";
+    out property <image> mark: @image-url("icons/shardis.svg");
+    out property <string> product: "Shardis";
     cross-axis-alignment: center;
     alignment: start;
-    Image { source: root.mark; width: root.size; height: root.size; }
-    Rectangle { width: 9px; }
-    Label {
-        text: root.brand == 0 ? "Stratum" : root.product;
-        letter-spacing: -0.5px;
-        font-size: root.brand == 0 ? 21px : 23px;
-        font-weight: 700;
-    }
-    if root.brand == 0: Label { text: "BiT"; font-size: 21px; font-weight: 700; color: Colors.ink; }
-}
-
-export component BrandPicker inherits HorizontalLayout {
-    in property <int> brand;
-    callback select(int);
-    spacing: 9px; height: 74px;
-    for i in 3: Panel {
-        border-color: root.brand == i ? Colors.ink : Colors.line;
-        background: root.brand == i ? Colors.selected : mouse.has-hover ? Colors.hover : Colors.paper;
-        Wordmark { alignment: center; brand: i; size: 30px; }
-        mouse := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); } }
-    }
+    spacing: 9px;
+    Image { source: root.mark; width: 34px; height: 34px; }
+    Label { text: root.product; letter-spacing: -0.5px; font-size: 23px; font-weight: 700; }
 }

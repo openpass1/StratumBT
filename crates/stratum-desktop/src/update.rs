@@ -72,12 +72,12 @@ fn select(releases: Vec<Release>, channel: UpdateChannel, current: &Version) -> 
 }
 
 fn filename(version: &Version) -> String {
-    format!("StratumBiT-{version}-windows-x64.exe")
+    format!("Shardis-{version}-windows-x64.exe")
 }
 
 fn client() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("StratumBiT/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Shardis/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         .build()?)
@@ -118,7 +118,7 @@ impl Update {
             .await?
             .error_for_status()?;
         let mut file = tempfile::Builder::new()
-            .prefix("stratumbit-")
+            .prefix("shardis-")
             .suffix(".exe")
             .tempfile()?;
         let mut hash = Sha256::new();
@@ -166,7 +166,7 @@ pub fn install(package: Package) -> Result<()> {
     let exe = std::env::current_exe()?;
     let folder = exe.parent().context("Не найдена папка приложения")?;
     let backup = tempfile::Builder::new()
-        .prefix("StratumBiT-")
+        .prefix("Shardis-")
         .suffix(".previous")
         .tempfile_in(folder)
         .context("Для обновления нужна запись в папку программы")?
@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn replace_and_restart() -> Result<()> {
         use std::{env, fs, process::Command};
-        const COPY: &str = "StratumBiT-update-test.exe";
+        const COPY: &str = "Shardis-update-test.exe";
         let exe = env::current_exe()?;
         if exe.file_name().unwrap() == COPY && env::var_os("STRATUM_UPDATER_CHILD").is_some() {
             let candidate = exe.with_file_name("candidate.exe");

@@ -1,4 +1,4 @@
-//! Queue, preferences and local session state for StratumBiT.
+//! Queue, preferences and local session state for Shardis.
 //!
 //! The application owns one [Queue]. Feed it user commands, backend reports
 //! and periodic [Input::Tick]s. Execute the returned [Effect]s in order.

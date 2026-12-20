@@ -1,9 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod locks;
 mod service;
 mod view;
 
 use anyhow::{Context, Result, ensure};
+use shardis::{metainfo::Source, update};
 use slint::{
     ComponentHandle, Model,
     winit_030::{
@@ -15,7 +17,6 @@ use slint::{
     },
 };
 use stratum_core::{Direction, Input, UpdateChannel};
-use stratumbit::{metainfo::Source, update};
 
 use service::{Command, Sender};
 
@@ -134,6 +135,13 @@ fn action(app: &App, tx: &Sender, name: &str) {
             app.set_pending_action(true);
             Command::Overwrite
         }
+        "locks" if app.get_modal() == 9 => {
+            let request = app.get_lock_request().wrapping_add(1);
+            app.set_lock_request(request);
+            app.set_scanning(true);
+            app.set_lock_users(view::model(vec![]));
+            Command::Locks(app.get_lock_path().as_str().into(), request)
+        }
         "card" => Command::Card,
         "file" => {
             if let Some(path) = rfd::FileDialog::new()
@@ -201,10 +209,6 @@ fn bind(app: &App, tx: Sender) {
     let send = tx.clone();
     app.on_column(move |i| {
         let _ = send.send(Command::Column(i));
-    });
-    let send = tx.clone();
-    app.on_brand(move |i| {
-        let _ = send.send(Command::Brand(i));
     });
     let weak = app.as_weak();
     let send = tx.clone();
@@ -321,20 +325,18 @@ mod tray {
     slint::slint! {
         #[edition = "1.19"]
         export component Tray inherits SystemTrayIcon {
-            in property <image> mark: @image-url("../ui/icons/stratum.svg");
-            in property <string> product: "StratumBiT";
-            icon: mark;
-            tooltip: product;
+            icon: @image-url("../ui/icons/shardis.svg");
+            tooltip: "Shardis";
             callback restore();
             callback quit();
             clicked => { root.restore(); }
             Menu {
-                MenuItem { title: "Открыть " + root.product; activated => { root.restore(); } }
+                MenuItem { title: "Открыть Shardis"; activated => { root.restore(); } }
                 MenuItem { title: "Выход"; activated => { root.quit(); } }
             }
         }
     }
-    pub fn setup(app: &App) -> Result<()> {
+    pub fn setup(app: &App) -> Result<Tray> {
         let tray = Tray::new()?;
         let weak = app.as_weak();
         tray.on_restore(move || {
@@ -359,27 +361,32 @@ mod tray {
             }
             slint::CloseRequestResponse::HideWindow
         });
-        app.on_rebrand(move |mark, product| {
-            tray.set_mark(mark);
-            tray.set_product(product);
-        });
-        Ok(())
+        Ok(tray)
+    }
+}
+
+fn profile_dir(base: &std::path::Path) -> std::path::PathBuf {
+    // Older entries have absolute paths to cached metadata. Use the same
+    // profile and single-instance lock when upgrading an existing queue.
+    let old = base.join("StratumBiT");
+    if old.join("queue.sqlite").is_file() {
+        old
+    } else {
+        base.join("Shardis")
     }
 }
 
 fn run() -> Result<()> {
-    let profile = dirs::data_local_dir()
-        .context("Нет папки профиля")?
-        .join("StratumBiT");
+    let profile = profile_dir(&dirs::data_local_dir().context("Нет папки профиля")?);
     std::fs::create_dir_all(&profile)?;
     let guard = std::fs::File::create(profile.join("session.lock"))?;
     fs2::FileExt::try_lock_exclusive(&guard)
-        .context("StratumBiT уже запущен. Проверьте значок в трее")?;
+        .context("Shardis уже запущен. Проверьте значок в трее")?;
     let app = App::new()?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx.clone());
     #[cfg(windows)]
-    tray::setup(&app)?;
+    let _tray = tray::setup(&app)?;
     app.show()?;
     let ui = app.as_weak();
     let worker = std::thread::spawn(move || {
@@ -409,7 +416,7 @@ fn run() -> Result<()> {
 fn main() {
     if let Err(e) = run() {
         let _ = rfd::MessageDialog::new()
-            .set_title("StratumBiT")
+            .set_title("Shardis")
             .set_level(rfd::MessageLevel::Error)
             .set_description(format!("{e:#}"))
             .show();

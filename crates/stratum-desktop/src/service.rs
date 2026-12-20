@@ -2,14 +2,14 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use librqbit::{DhtSessionConfig, ListenerOptions, Session, SessionOptions};
-use slint::Weak;
-use stratum_core::{Input, Queue, UpdateChannel};
-use stratumbit::{
+use shardis::{
     engine::Engine,
     files::Plan,
     metainfo::{self, Preview, Source},
     update::{self, Update},
 };
+use slint::Weak;
+use stratum_core::{Input, Queue, UpdateChannel};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender},
     task::JoinSet,
@@ -38,7 +38,7 @@ pub enum Command {
     Decline,
     Remove(String, bool),
     Column(i32),
-    Brand(i32),
+    Locks(PathBuf, i32),
     Channel(UpdateChannel),
     Auto,
     Check,
@@ -160,20 +160,32 @@ impl Worker {
                 self.engine.remove(key, files).await?;
                 close = true;
             }
+            Command::Locks(path, request) => {
+                let ui = self.ui.clone();
+                tokio::task::spawn_blocking(move || {
+                    let names = match crate::locks::users(&path) {
+                        Ok(owners) if owners.is_empty() => {
+                            vec!["Windows не сообщила об открытых приложениях.".to_string()]
+                        }
+                        Ok(owners) => owners,
+                        Err(e) => vec![format!("Проверка не удалась. {e:#}")],
+                    };
+                    let _ = ui.upgrade_in_event_loop(move |app| {
+                        if app.get_modal() == 9 && app.get_lock_request() == request {
+                            app.set_lock_users(view::model(
+                                names.into_iter().map(Into::into).collect(),
+                            ));
+                            app.set_scanning(false);
+                        }
+                    });
+                });
+            }
             Command::Column(index) => {
                 if index == -1 {
                     settings.columns = stratum_core::DEFAULT_COLUMNS;
                 } else if let Some(flag) = settings.columns.get_mut(index as usize) {
                     *flag = !*flag;
                 }
-                save = true;
-            }
-            Command::Brand(brand) => {
-                settings.brand = match brand {
-                    1 => stratum_core::Brand::Sparsis,
-                    2 => stratum_core::Brand::Shardis,
-                    _ => stratum_core::Brand::Stratum,
-                };
                 save = true;
             }
             Command::Queue(input) => {
@@ -195,7 +207,6 @@ impl Worker {
                 draft.update_channel = settings.update_channel;
                 draft.check_updates = settings.check_updates;
                 draft.columns = settings.columns;
-                draft.brand = settings.brand;
                 settings = draft;
                 save = true;
                 close = true;
@@ -357,7 +368,7 @@ pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Comman
             persistence: None,
             ..Default::default()
         }),
-        client_name_and_version: Some(format!("StratumBiT {}", update::VERSION)),
+        client_name_and_version: Some(format!("Shardis {}", update::VERSION)),
         ..Default::default()
     };
     let session = Session::new_with_opts(profile.clone(), options).await?;

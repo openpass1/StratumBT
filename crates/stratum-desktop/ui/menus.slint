@@ -34,7 +34,7 @@ export component Context inherits Panel {
     callback choose(string);
     callback column(int);
     width: kind == 1 ? 318px : kind == 2 ? 262px : 216px;
-    height: kind == 1 ? 370px : kind == 2 ? 161px : 367px;
+    height: kind == 1 ? 370px : kind == 2 ? 196px : 367px;
     drop-shadow-color: #13254628;
     drop-shadow-blur: 16px;
     drop-shadow-offset-y: 5px;
@@ -60,6 +60,7 @@ export component Context inherits Panel {
         if root.kind == 2: VerticalLayout {
             spacing: 2px;
             Item { label: "Показать в Проводнике"; enabled: root.file.selected; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("reveal"); } }
+            Item { label: "Кто использует файл?"; glyph: @image-url("icons/warning.svg"); enabled: root.file.selected; clicked => { root.choose("locks"); } }
             Item { label: "Копировать путь"; glyph: @image-url("icons/copy.svg"); enabled: root.file.selected; clicked => { root.choose("file-path"); } }
             Item { label: "Копировать имя"; glyph: @image-url("icons/file.svg"); clicked => { root.choose("file-name"); } }
         }

@@ -19,7 +19,7 @@ use stratum_core::Torrent;
 use crate::metainfo::{Meta, Preview};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Stamp {
+pub(crate) struct Stamp {
     identity: [u64; 2],
     created: Option<SystemTime>,
     size: u64,
@@ -27,12 +27,16 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn same_file(&self, other: &Self) -> bool {
+    pub(crate) fn same_file(&self, other: &Self) -> bool {
         self.identity == other.identity && self.created == other.created
     }
 }
 
-fn stamp(path: &Path, attr: &fs::Metadata) -> Result<Stamp> {
+pub(crate) fn read_stamp(
+    path: &Path,
+    attr: &fs::Metadata,
+    _handle: Option<&fs::File>,
+) -> Result<Stamp> {
     #[cfg(unix)]
     let (identity, links) = {
         use std::os::unix::fs::MetadataExt;
@@ -40,8 +44,14 @@ fn stamp(path: &Path, attr: &fs::Metadata) -> Result<Stamp> {
     };
     #[cfg(windows)]
     let (identity, links) = {
-        let file = fs::File::open(path)?;
-        let info = winapi_util::file::information(&file)?;
+        let temp;
+        let file = if let Some(handle) = _handle {
+            handle
+        } else {
+            temp = fs::File::open(path)?;
+            &temp
+        };
+        let info = winapi_util::file::information(file)?;
         (
             [info.volume_serial_number(), info.file_index()],
             info.number_of_links(),
@@ -110,7 +120,7 @@ fn inspect_file(path: &Path) -> Result<Option<Stamp>> {
         "Вместо файла найдена папка или устройство {}",
         path.display()
     );
-    Ok(Some(stamp(path, &attr)?))
+    Ok(Some(read_stamp(path, &attr, None)?))
 }
 
 pub fn selected(files: &[u32], id: u32) -> bool {
@@ -385,7 +395,7 @@ impl Ownership {
     }
 }
 
-pub fn before_start(t: &Torrent, meta: &Meta) -> Result<Option<BoxStorageFactory>> {
+pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactory, Handles)> {
     let root = output(t)?;
     check_directory(root)?;
     let mut ownership = Ownership::load(t)?;
@@ -426,9 +436,6 @@ pub fn before_start(t: &Torrent, meta: &Meta) -> Result<Option<BoxStorageFactory
     if changed {
         ownership.save(t)?;
     }
-    if t.files.is_empty() && originals.is_empty() {
-        return Ok(None);
-    }
     let guard = if originals.is_empty() {
         None
     } else {
@@ -441,11 +448,27 @@ pub fn before_start(t: &Torrent, meta: &Meta) -> Result<Option<BoxStorageFactory
             ),
         }))
     };
-    Ok(Some(Box::new(SelectiveStorage {
-        ids: t.files.clone(),
-        scratch: Path::new(&t.source).with_extension("parts"),
-        guard,
-    })))
+    let handles = Handles::default();
+    let paths = meta
+        .files
+        .iter()
+        .filter(|f| selected(&t.files, f.id))
+        .map(|f| {
+            (
+                f.id as usize,
+                (root.join(&f.name), ownership.files[&f.id].clone()),
+            )
+        })
+        .collect();
+    Ok((
+        Box::new(SelectiveStorage {
+            handles: handles.clone(),
+            paths,
+            scratch: Path::new(&t.source).with_extension("parts"),
+            guard,
+        }),
+        handles,
+    ))
 }
 
 pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Result<()> {
@@ -500,11 +523,13 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
 /// neighbours. Keep those boundary bytes away from unselected user files.
 #[derive(Clone)]
 struct SelectiveStorage {
-    ids: Vec<u32>,
+    handles: Handles,
+    paths: BTreeMap<usize, (PathBuf, Stamp)>,
     scratch: PathBuf,
     guard: Option<Arc<WriteLog>>,
 }
 
+use crate::handles::Handles;
 use librqbit::{
     ManagedTorrentShared, TorrentMetadata,
     storage::{
@@ -529,24 +554,26 @@ impl StorageFactory for SelectiveStorage {
         metadata: &TorrentMetadata,
     ) -> Result<Self::Storage> {
         check_directory(&self.scratch)?;
-        let mut infos = metadata.file_infos.clone();
-        for (i, file) in infos.iter_mut().enumerate() {
-            if !file.attrs.padding && !selected(&self.ids, i as u32) {
-                let scratch = self.scratch.join(i.to_string());
-                inspect_file(&scratch)?;
-                // FilesystemStorage joins these names with the output
-                // directory using PathBuf::push, so absolute paths replace it.
-                file.relative_filename = scratch;
+        let mut paths = Vec::with_capacity(metadata.file_infos.len());
+        for (i, file) in metadata.file_infos.iter().enumerate() {
+            if file.attrs.padding {
+                paths.push(None);
+            } else if let Some((path, stamp)) = self.paths.get(&i) {
+                let current = inspect_file(path)?.context("Файл исчез до начала загрузки")?;
+                ensure!(stamp.same_file(&current), "Файл заменён до начала загрузки");
+                paths.push(Some((path.clone(), current)));
+            } else {
+                let path = self.scratch.join(i.to_string());
+                let stamp = if let Some(stamp) = inspect_file(&path)? {
+                    stamp
+                } else {
+                    fs::create_dir_all(&self.scratch)?;
+                    create_new(&path)?
+                };
+                paths.push(Some((path, stamp)));
             }
         }
-        let mapped = TorrentMetadata {
-            info: metadata.info.clone(),
-            file_infos: infos,
-            torrent_bytes: metadata.torrent_bytes.clone(),
-            info_bytes: metadata.info_bytes.clone(),
-        };
-        let mut storage = self.create(shared, &mapped)?;
-        storage.init(shared, &mapped)?;
+        let storage = self.handles.open(shared, metadata, paths)?;
         if let Some(log) = self.guard.clone() {
             return Ok(Box::new(CheckedStorage {
                 inner: storage,
