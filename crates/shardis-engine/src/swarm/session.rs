@@ -31,7 +31,7 @@ const MAX_REQUESTS: usize = 64;
 
 enum Outcome {
     Complete,
-    Exhausted(io::Error),
+    Exhausted(io::Error, Vec<SocketAddr>),
 }
 
 // A newly discovered peer may start one early group per wait. Keep
@@ -53,6 +53,7 @@ struct Peer {
     commands: mpsc::Sender<Command>,
     task: JoinHandle<()>,
     have: Vec<bool>,
+    advertised: bool,
     unchoked: bool,
     // Consecutive CHOKEs that actually revoked outstanding requests.
     refusals: u8,
@@ -126,6 +127,7 @@ impl<'a> Session<'a> {
             commands,
             task,
             have: vec![false; self.have.len()],
+            advertised: false,
             unchoked: false,
             refusals: 0,
             closed: false,
@@ -212,17 +214,28 @@ impl<'a> Session<'a> {
         disk: &mut Queue,
     ) -> io::Result<()> {
         let mut failures = 0u32;
+        // An early group can fail before the original retry deadline.
+        // Keep one-shot offers across that attempt, bounded like a group.
+        let mut replacements = Vec::new();
         loop {
             let before = self.remaining;
-            let reason = match self.group(meta, clock, addresses, disk).await? {
+            let (reason, offers) = match self.group(meta, clock, addresses, disk).await? {
                 Outcome::Complete => return Ok(()),
-                Outcome::Exhausted(reason) => reason,
+                Outcome::Exhausted(reason, replacements) => (reason, replacements),
             };
             clock.check()?;
             let Some(monitor) = self.network.monitor.clone() else {
                 return Err(reason);
             };
             monitor.exhausted();
+            replacements.retain(|&addr| {
+                !self
+                    .stats
+                    .addresses
+                    .iter()
+                    .any(|&used| self.network.scope.same_peer(used, addr))
+            });
+            super::extend_candidates(&self.network, &mut replacements, offers, 8, &[]);
             failures = if self.remaining < before {
                 1
             } else {
@@ -248,6 +261,20 @@ impl<'a> Session<'a> {
                         .deferred
                         .as_ref()
                         .map_or(&[][..], |d| d.addresses.as_slice());
+                    // A host may report the spare addresses only once.
+                    // Recheck policy after waiting, before using the offer.
+                    if self.deferred.is_none() && !replacements.is_empty() {
+                        super::extend_candidates(
+                            &self.network,
+                            &mut unique,
+                            std::mem::take(&mut replacements),
+                            super::MAX_PEERS,
+                            deferred,
+                        );
+                        if !unique.is_empty() {
+                            break unique;
+                        }
+                    }
                     super::extend_candidates(
                         &self.network,
                         &mut unique,
@@ -312,7 +339,7 @@ impl<'a> Session<'a> {
         for peer in &self.peers {
             peer.task.abort();
         }
-        let rotate = matches!(result, Ok(Outcome::Exhausted(_)));
+        let rotate = matches!(result, Ok(Outcome::Exhausted(..)));
         for (id, peer) in self.peers.drain(..).enumerate() {
             let _ = peer.task.await;
             if rotate {
@@ -412,10 +439,33 @@ impl<'a> Session<'a> {
                 active |= self.discover(candidates, meta, sender) > 0;
             }
             self.publish(periodic);
-            if (!active || stalled) && pending == 0 {
-                return Ok(Outcome::Exhausted(self.last_error.take().unwrap_or_else(
-                    || io::Error::new(ErrorKind::UnexpectedEof, "no peers left for missing pieces"),
-                )));
+            let mut replacements = Vec::new();
+            if periodic
+                && active
+                && !stalled
+                && pending == 0
+                && !turn.waiting()
+                && self.can_replace_group()
+                && let Some(monitor) = &self.network.monitor
+            {
+                let mut exclude = self.stats.addresses.clone();
+                if let Some(d) = self.deferred.as_ref().filter(|d| d.active()) {
+                    exclude.extend_from_slice(&d.addresses);
+                }
+                super::extend_candidates(
+                    &self.network,
+                    &mut replacements,
+                    monitor.replacement_candidates(&exclude, 8),
+                    8,
+                    &exclude,
+                );
+                clock.check()?;
+            }
+            if (!active || stalled || !replacements.is_empty()) && pending == 0 {
+                let reason = self.last_error.take().unwrap_or_else(|| {
+                    io::Error::new(ErrorKind::UnexpectedEof, "no peers left for missing pieces")
+                });
+                return Ok(Outcome::Exhausted(reason, replacements));
             }
             let can_read = active && pending < disk::CAPACITY;
             let elapsed = start.elapsed().as_millis() as u64;
@@ -482,6 +532,22 @@ impl<'a> Session<'a> {
             }
         }
         Ok(Outcome::Complete)
+    }
+
+    fn can_replace_group(&mut self) -> bool {
+        // Never recycle contributor IDs in place. Wait for all handshakes
+        // and initial availability reports, then require a quiet interval.
+        self.peers.len() == super::MAX_PEERS
+            && self.last_block.elapsed() >= Duration::from_secs(1)
+            && self
+                .peers
+                .iter()
+                .all(|p| p.closed || (p.connected && p.advertised))
+            && !self.picker.has_requests()
+            && !self.picker.has_unrequested_work()
+            // Isolation masks temporarily choked sources in the picker.
+            // Inspect their original maps before abandoning the group.
+            && !self.isolated.keys().any(|&i| self.peers.iter().any(|p| !p.closed && p.have[i as usize]))
     }
 
     fn discount_wait(&self, turn: &network::Turn) -> bool {
@@ -611,8 +677,12 @@ impl<'a> Session<'a> {
                 self.disconnect(id, error);
                 return Ok(());
             }
-            Event::Bitfield(map) => self.peers[id].have = map,
+            Event::Bitfield(map) => {
+                self.peers[id].advertised = true;
+                self.peers[id].have = map;
+            }
             Event::Have(i) => {
+                self.peers[id].advertised = true;
                 if self.peers[id].have[i as usize] {
                     return Ok(());
                 }

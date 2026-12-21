@@ -216,6 +216,13 @@ pub trait Monitor: Send + Sync {
     fn additional_candidates(&self, _attempted: &[SocketAddr], _limit: usize) -> Vec<SocketAddr> {
         self.candidates()
     }
+    /// Opt in to replacing a group whose connection IDs are exhausted
+    /// and whose remaining peers advertise no needed work. The driver
+    /// rechecks these offers before reconnecting and honors retry_delay.
+    /// Returning nothing leaves the existing group running.
+    fn replacement_candidates(&self, _attempted: &[SocketAddr], _limit: usize) -> Vec<SocketAddr> {
+        Vec::new()
+    }
     /// Optional early retry during a backoff. Return only new candidates
     /// discovered after retry_delay, never a rotation of existing entries.
     /// Hosts without late discovery retain the original retry schedule.

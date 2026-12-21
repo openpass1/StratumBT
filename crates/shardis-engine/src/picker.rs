@@ -37,6 +37,18 @@ struct Peer {
 }
 
 impl Peer {
+    fn next_rank(&mut self, ready: &BTreeSet<Rank>) -> Option<Rank> {
+        if !self.unchoked || self.have.is_empty() {
+            return None;
+        }
+        let rank = ready
+            .range(self.cursor..)
+            .copied()
+            .find(|&(_, index)| self.have[index as usize]);
+        self.cursor = rank.unwrap_or((usize::MAX, u32::MAX));
+        rank
+    }
+
     fn remove(&mut self, block: Block) -> Option<Flight> {
         let i = self.flights.iter().position(|f| f.ticket.block == block)?;
         Some(self.flights.swap_remove(i))
@@ -207,13 +219,8 @@ impl Picker {
             return None;
         }
         let deadline = now_ms.saturating_add(timeout_ms);
-        let rank = self
-            .ready
-            .range(p.cursor..)
-            .copied()
-            .find(|&(_, i)| p.have[i as usize]);
+        let rank = p.next_rank(&self.ready);
         let (ticket, other) = if let Some(rank @ (_, index)) = rank {
-            p.cursor = rank;
             let piece = self.pieces[index as usize]
                 .as_mut()
                 .expect("selected piece");
@@ -224,11 +231,7 @@ impl Picker {
             self.outstanding += 1;
             (ticket, None)
         } else {
-            p.cursor = (usize::MAX, u32::MAX);
-            // Exhaust *all* currently available work first. A missing piece
-            // with zero known sources must not prevent finishing the rest.
-            if !self.ready.is_empty() || self.outstanding == 0 || self.outstanding > ENDGAME_BLOCKS
-            {
+            if self.outstanding == 0 || self.outstanding > ENDGAME_BLOCKS {
                 return None;
             }
             let (other, ticket) = self.duplicate(peer, now_ms)?;
@@ -263,6 +266,18 @@ impl Picker {
             .flat_map(|(&id, p)| p.flights.iter().enumerate().map(move |(i, f)| (id, i, f)))
             .filter(|(_, _, f)| have[f.ticket.block.index as usize] && f.ready_to_duplicate(now))
             .min_by_key(|(_, _, f)| f.sent)?;
+        // A CHOKE does not change rarity. It does mean that a piece
+        // available only from choked peers cannot use a fresh request.
+        // Probe only after locating an old enough backup candidate, and
+        // reuse the same per-peer cursors as normal scheduling.
+        if !self.ready.is_empty()
+            && self
+                .peers
+                .values_mut()
+                .any(|p| p.next_rank(&self.ready).is_some())
+        {
+            return None;
+        }
         let f = &mut self.peers.get_mut(&other)?.flights[i];
         f.other = Some(peer);
         Some((other, f.ticket))
@@ -284,6 +299,13 @@ impl Picker {
         let piece = self.pieces[block.index as usize].as_mut()?;
         let winner = piece.receive_from(f.ticket, block, peer as u64)?;
         Some((winner, f.other))
+    }
+
+    /// Include choked sources here. A temporary CHOKE should not cause a
+    /// whole group to be torn down while its peers have needed pieces.
+    pub(crate) fn has_unrequested_work(&mut self) -> bool {
+        self.refresh();
+        !self.ready.is_empty()
     }
 
     pub(crate) fn has_requests(&self) -> bool {

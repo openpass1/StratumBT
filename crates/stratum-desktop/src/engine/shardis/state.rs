@@ -610,6 +610,9 @@ impl Monitor for State {
         }
         result
     }
+    fn replacement_candidates(&self, attempted: &[SocketAddr], limit: usize) -> Vec<SocketAddr> {
+        self.additional_candidates(attempted, limit)
+    }
     fn fresh_candidates(&self) -> Vec<SocketAddr> {
         let mut pool = self.pool.lock().unwrap();
         let mut result = Vec::new();
