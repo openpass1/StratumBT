@@ -59,6 +59,21 @@ jobs:
         run: ./.github/scripts/measure-limits.ps1
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
+      - name: Recheck files, repair two pieces and stop one or five concurrent storage jobs
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo +stable build --locked --release -p shardis-engine --example storage_lab
+          foreach ($jobs in 1, 5) {
+            ./target/release/examples/storage_lab.exe --jobs $jobs --mib 32 --dir "$env:RUNNER_TEMP"
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-Storage-Lab-Windows-x64
+          path: target/release/examples/storage_lab.exe
+          if-no-files-found: error
+          retention-days: 14
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example discovery_demo
       - run: cargo +stable run --locked --release -p shardis-engine --example discovery_demo -- --large
