@@ -202,7 +202,7 @@ pub(super) struct Task {
 }
 
 impl Task {
-    pub(super) fn failure(&self) -> Option<String> {
+    pub(super) fn failure(&self) -> Option<super::Failure> {
         self.state.failure()
     }
 

@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Error, ErrorKind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -168,7 +168,33 @@ fn record(guard: Option<&WriteLog>, id: u32) -> Result<()> {
 }
 
 impl HandleControl for Native {
+    fn validate_released(&self) -> Result<()> {
+        let guard = self
+            .files
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ошибка дискового потока"))?;
+        // A failed writer may already have closed its storage. Merely
+        // losing the handle set is not evidence of a changed file.
+        let Some(files) = guard.as_ref() else {
+            return Ok(());
+        };
+        for slot in files.slots.values() {
+            if slot.selected && matches!(slot.access, Access::Verified) {
+                slot.validate_cached().with_context(|| {
+                    format!(
+                        "Не удалось подтвердить готовый файл — {}",
+                        slot.path.display()
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()> {
+        if finished {
+            self.validate_released()?;
+        }
         self.with_files(|files| {
             for (&id, slot) in &mut files.slots {
                 if !matches!(slot.access, Access::Verified)
@@ -217,6 +243,28 @@ fn active_options(write: bool) -> OpenOptions {
     options
 }
 
+// Inspect the actual handle. Exclude editors of released files whose
+// LastWriteTime Windows may defer until they close the writer.
+fn current_stamp(path: &Path, writing: bool) -> Result<Stamp> {
+    check_directory(path.parent().context("У файла нет папки")?)?;
+    ensure!(
+        attributes(path)?.is_some_and(|attr| attr.is_file()),
+        "Файл отсутствует"
+    );
+    let file = if writing {
+        // A second read handle must allow our existing Windows writer.
+        File::open(path)?
+    } else {
+        active_options(false).open(path)?
+    };
+    read_stamp(path, &file.metadata()?, Some(&file))
+}
+
+pub(crate) fn released_stamp(path: &Path) -> Result<Stamp> {
+    current_stamp(path, false)
+        .with_context(|| format!("Не удалось подтвердить готовый файл — {}", path.display()))
+}
+
 impl Slot {
     // Called at the reconnect barrier with no outstanding disk operations.
     // Follow the authorized path again, even when a handle is still open:
@@ -227,21 +275,8 @@ impl Slot {
             // still requires an exclusive create.
             return Ok(());
         };
-        check_directory(self.path.parent().context("У файла нет папки")?)?;
-        ensure!(
-            attributes(&self.path)?.is_some_and(|attr| attr.is_file()),
-            "Файл отсутствует"
-        );
         let writing = matches!(self.access, Access::Writing { .. });
-        let file = if writing {
-            // A second read handle must allow our existing Windows writer.
-            File::open(&self.path)?
-        } else {
-            // Briefly exclude live editors whose LastWriteTime may still
-            // be stale. Verified files stay unlocked between checks.
-            active_options(false).open(&self.path)?
-        };
-        let current = read_stamp(&self.path, &file.metadata()?, Some(&file))?;
+        let current = current_stamp(&self.path, writing)?;
         let unchanged = if cfg!(windows) && writing {
             // The writer already denies external writes and renames. Windows
             // may defer its own LastWriteTime until this handle is closed.

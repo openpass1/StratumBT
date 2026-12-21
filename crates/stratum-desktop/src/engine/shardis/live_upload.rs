@@ -1,4 +1,6 @@
 //! Hold a single incoming connection across the download-to-seed decision.
+mod changed;
+mod seed_changed;
 use std::{
     fs,
     io::ErrorKind,

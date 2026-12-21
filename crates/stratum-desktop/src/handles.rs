@@ -15,9 +15,12 @@ use librqbit::{
     },
 };
 
-use crate::files::{Stamp, read_stamp};
+use crate::files::{Stamp, read_stamp, released_stamp};
 
 pub(crate) trait HandleControl: Send + Sync {
+    /// Revalidate earlier releases without finalizing incomplete files.
+    fn validate_released(&self) -> Result<()>;
+    /// Called once on the transition to complete, not on every seeding tick.
     fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()>;
     fn close(&self);
 }
@@ -28,6 +31,7 @@ struct Slot {
     path: PathBuf,
     expected: Stamp,
     size: u64,
+    selected: bool,
     writer: Option<FilesystemStorage>,
 }
 
@@ -56,9 +60,24 @@ impl Slot {
 pub(crate) struct RqbitHandles(RwLock<Vec<Option<Slot>>>);
 
 impl HandleControl for RqbitHandles {
+    fn validate_released(&self) -> Result<()> {
+        let slots = self.0.read().unwrap();
+        for slot in slots.iter().flatten().filter(|s| s.writer.is_none()) {
+            ensure!(
+                slot.expected == released_stamp(&slot.path)?,
+                "Готовый файл изменился — {}",
+                slot.path.display()
+            );
+        }
+        Ok(())
+    }
+
     fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()> {
         if !finished && progress.is_empty() {
             return Ok(());
+        }
+        if finished {
+            self.validate_released()?;
         }
         let mut slots = self.0.write().unwrap();
         for (i, slot) in slots.iter_mut().enumerate() {
@@ -67,10 +86,10 @@ impl HandleControl for RqbitHandles {
                 && (finished || progress.get(i) == Some(&slot.size))
             {
                 // Windows commits the final last-write timestamp on close.
-                // Keep the original file ID, but record its verified length
-                // and timestamp to reject in-place edits on subsequent reads.
                 slot.writer = None;
-                slot.expected.update_after_write(&slot.path.metadata()?)?;
+                // Skipped neighbors only store the shared piece spans.
+                slot.expected
+                    .update_after_write(&slot.path, slot.selected.then_some(slot.size))?;
             }
         }
         Ok(())
@@ -87,6 +106,7 @@ impl RqbitHandles {
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
         paths: Vec<Option<(PathBuf, Stamp)>>,
+        selected: impl Fn(usize) -> bool,
     ) -> Result<Box<dyn TorrentStorage>> {
         ensure!(
             paths.len() == metadata.file_infos.len(),
@@ -99,7 +119,7 @@ impl RqbitHandles {
             info_bytes: metadata.info_bytes.clone(),
         };
         let mut slots = Vec::with_capacity(paths.len());
-        for (target, info) in paths.into_iter().zip(&metadata.file_infos) {
+        for (id, (target, info)) in paths.into_iter().zip(&metadata.file_infos).enumerate() {
             let Some((path, expected)) = target else {
                 slots.push(None);
                 continue;
@@ -114,6 +134,7 @@ impl RqbitHandles {
                 path,
                 expected,
                 size: info.len,
+                selected: selected(id),
                 writer: Some(writer),
             }));
         }
@@ -175,4 +196,45 @@ impl TorrentStorage for Storage {
     fn remove_directory_if_empty(&self, _path: &Path) -> Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn rqbit_rechecks_earlier_releases_at_completion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("released.bin");
+    std::fs::write(&path, b"original")?;
+    let slot = Slot {
+        expected: read_stamp(&path, &path.metadata()?, None)?,
+        size: 8,
+        selected: true,
+        path: path.clone(),
+        writer: None,
+    };
+    let mut expected = slot.expected.clone();
+    assert!(expected.update_after_write(&path, Some(7)).is_err());
+    expected.update_after_write(&path, Some(8))?;
+    let handles = RqbitHandles(RwLock::new(vec![Some(slot), None]));
+    handles.finish_verified(true, &[8, 0])?;
+    std::fs::rename(&path, dir.path().join("saved.bin"))?;
+    std::fs::write(&path, b"replaced")?;
+    assert!(expected.update_after_write(&path, Some(8)).is_err());
+    assert!(handles.finish_verified(true, &[8, 0]).is_err());
+    handles.close();
+    assert_eq!(std::fs::read(&path)?, b"replaced");
+    Ok(())
+}
+
+#[test]
+fn rqbit_partial_scratch_is_allowed_but_replacement_is_not() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("0");
+    std::fs::write(&path, [])?;
+    let mut expected = read_stamp(&path, &path.metadata()?, None)?;
+    std::fs::write(&path, [0; 37])?;
+    assert!(expected.update_after_write(&path, Some(16384)).is_err());
+    expected.update_after_write(&path, None)?;
+    std::fs::rename(&path, dir.path().join("saved"))?;
+    std::fs::write(&path, [0; 37])?;
+    assert!(expected.update_after_write(&path, None).is_err());
+    Ok(())
 }

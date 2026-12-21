@@ -376,6 +376,9 @@ pub enum Report {
     },
     /// A stop acknowledgement means that the worker has released its resources.
     Stopped,
+    /// The worker stopped because its storage could no longer vouch for
+    /// previously verified bytes. An ordinary transport error is not enough.
+    Invalidated(String),
     /// Terminal failure, including a failed start. No worker remains alive.
     Failed(String),
 }

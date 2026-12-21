@@ -634,3 +634,56 @@ fn only_a_full_check_can_complete_the_selection_after_a_single_file_repair() {
     assert_eq!(a.repair_file(), None);
     assert_eq!(a.repair_downloaded(), None);
 }
+
+#[test]
+fn only_the_current_source_failure_can_revoke_a_seed() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.apply(1, Report(a, Completed { downloaded: 100 }))
+        .unwrap();
+    let b = run(&q, "b");
+    q.apply(2, Report(a, Failed("transport".into()))).unwrap();
+    assert!(entry(&q, "a").complete());
+    assert_eq!(entry(&q, "a").downloaded(), 100);
+    q.apply(3, Resume("a".into())).unwrap();
+    let seed = run(&q, "a");
+    assert_ne!(seed, a);
+    q.apply(4, Report(a, Invalidated("stale".into()))).unwrap();
+    assert!(entry(&q, "a").complete());
+    assert_eq!(run(&q, "a"), seed);
+    q.apply(5, Report(seed, Invalidated("changed".into())))
+        .unwrap();
+    assert!(!entry(&q, "a").complete());
+    assert_eq!(entry(&q, "a").downloaded(), 0);
+    assert_eq!(entry(&q, "a").status(), Status::Failed("changed"));
+    q.apply(6, Resume("a".into())).unwrap();
+    assert_eq!(run(&q, "b"), b);
+    assert_eq!(entry(&q, "a").status(), Status::Queued);
+}
+
+#[test]
+fn losing_a_repair_source_only_revokes_the_repair_counter() {
+    let mut q = queue(&["a"]);
+    let first = run(&q, "a");
+    q.apply(1, interrupted(first, 52, Some("pause"))).unwrap();
+    q.apply(
+        2,
+        Repair {
+            key: "a".into(),
+            file: Some(2),
+        },
+    )
+    .unwrap();
+    let repair = run(&q, "a");
+    q.apply(3, Report(repair, Progress { downloaded: 20 }))
+        .unwrap();
+    q.apply(4, Stop("a".into())).unwrap();
+    q.apply(5, Report(repair, Invalidated("changed".into())))
+        .unwrap();
+    let job = entry(&q, "a");
+    assert_eq!(job.status(), Status::Stopped);
+    assert_eq!(job.downloaded(), 52);
+    assert_eq!(job.repair_downloaded(), Some(0));
+    assert_eq!(job.repair_file(), Some(2));
+    assert!(!job.complete());
+}

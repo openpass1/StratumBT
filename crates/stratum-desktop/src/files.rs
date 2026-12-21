@@ -4,7 +4,7 @@ mod audit;
 mod native;
 pub use audit::Audit;
 pub(crate) use audit::verify;
-pub(crate) use native::before_native_start;
+pub(crate) use native::{before_native_start, released_stamp};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -33,9 +33,18 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    pub(crate) fn update_after_write(&mut self, metadata: &fs::Metadata) -> Result<()> {
-        self.size = metadata.len();
-        self.modified = metadata.modified()?;
+    pub(crate) fn update_after_write(
+        &mut self,
+        path: &Path,
+        required_size: Option<u64>,
+    ) -> Result<()> {
+        let current = released_stamp(path)?;
+        ensure!(
+            self.same_file(&current) && required_size.is_none_or(|size| current.size == size),
+            "Файл изменился во время загрузки — {}",
+            path.display()
+        );
+        *self = current;
         Ok(())
     }
 
@@ -671,7 +680,9 @@ impl StorageFactory for SelectiveStorage {
                 paths.push(Some((path, stamp)));
             }
         }
-        let storage = self.handles.open(shared, metadata, paths)?;
+        let storage = self.handles.open(shared, metadata, paths, |id| {
+            self.plan.paths.contains_key(&id)
+        })?;
         if let Some(log) = self.plan.guard.clone() {
             return Ok(Box::new(CheckedStorage {
                 inner: storage,
@@ -888,6 +899,7 @@ mod tests {
         fs::write(&last, b"mine")?;
         assert!(storage.read(2, 0, &mut [0; 4]).is_err());
         storage.write(0, 0, b"ok")?;
+        assert!(handles.finish_verified(true, &[2, 0, 4]).is_err());
         handles.close();
         assert!(storage.write(0, 0, b"no").is_err());
         assert!(before_native_start(&t, &preview.meta).is_err());

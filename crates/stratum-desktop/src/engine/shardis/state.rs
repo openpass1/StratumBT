@@ -25,7 +25,10 @@ use std::{
 };
 
 use super::{Peer, Phase, Snapshot};
-use crate::{engine::Sources, swarm::Totals};
+use crate::{
+    engine::{Failure, Sources},
+    swarm::Totals,
+};
 use shardis_engine::pieces::{BLOCK_SIZE, Block};
 
 // Work still owed for the last block. One nanosecond at R bytes/s
@@ -165,7 +168,7 @@ struct Latest {
     have: Vec<bool>,
     outgoing: Vec<network::Peer>,
     uploads: HashMap<SocketAddr, u64>,
-    error: Option<String>,
+    error: Option<Failure>,
     since: Instant,
     last_down: u64,
     last_up: u64,
@@ -331,9 +334,16 @@ impl State {
     pub fn fail(&self, message: String) {
         // Source validation can fail in an upload worker. Preserve that
         // cause when the cancelled download subsequently reports Interrupted.
-        self.latest.lock().unwrap().error.get_or_insert(message);
+        self.latest
+            .lock()
+            .unwrap()
+            .error
+            .get_or_insert(Failure::Transfer(message));
     }
-    pub(super) fn failure(&self) -> Option<String> {
+    pub(super) fn invalidate_source(&self, message: String) {
+        self.latest.lock().unwrap().error = Some(Failure::Invalidated(message));
+    }
+    pub(super) fn failure(&self) -> Option<Failure> {
         self.latest.lock().unwrap().error.clone()
     }
 
@@ -352,7 +362,7 @@ impl State {
     pub fn snapshot(&self) -> Result<Snapshot> {
         let mut last = self.latest.lock().unwrap();
         if let Some(e) = &last.error {
-            bail!("{e}");
+            bail!("{}", e.message());
         }
         let up = self.uploaded.load(Ordering::Relaxed);
         let elapsed = last.since.elapsed();
