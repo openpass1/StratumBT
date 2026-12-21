@@ -45,8 +45,10 @@ function Assert-Registration([bool]$Enabled) {
     $registeredApp = [Microsoft.Win32.Registry]::GetValue($registered, 'Shardis', $null)
     $entry = [Microsoft.Win32.Registry]::GetValue($openWith, $progId, $null)
     if ($Enabled) {
-        if ($command -ne ('"' + $exe + '" "%1"') -or $handler -ne $progId -or
-            $registeredApp -ne $capabilities -or $null -eq $entry) { throw 'Incomplete file association' }
+        if ($command -ne ('"' + $exe + '" "%1"')) { throw 'Incorrect Open command' }
+        if ($handler -ne $progId) { throw 'Missing Capabilities association' }
+        if ($registeredApp -ne $capabilities) { throw 'Missing RegisteredApplications entry' }
+        if ($null -eq $entry) { throw 'Missing OpenWithProgids registration' }
     } elseif ($command -or $handler -or $registeredApp -or $null -ne $entry) {
         throw 'Unexpected Shardis registration'
     }
@@ -98,7 +100,7 @@ public static class ShardisShell {
     }
     public static void Escape(IntPtr window) {
         if (!PostMessageW(window, 0x100, (IntPtr)27, (IntPtr)0x10001) ||
-            !PostMessageW(window, 0x101, (IntPtr)27, (IntPtr)0xC0010001L))
+            !PostMessageW(window, 0x101, (IntPtr)27, new IntPtr(unchecked((int)0xC0010001))))
             throw new Exception("Cannot dismiss the preview");
     }
 }
