@@ -319,11 +319,26 @@ enum Fault {
 }
 
 fn failover(fault: Fault) -> io::Result<()> {
+    #[derive(Default)]
+    struct Reports {
+        failed: std::sync::Mutex<Vec<u32>>,
+        blamed: std::sync::Mutex<Vec<SocketAddr>>,
+    }
+    impl shardis_engine::network::Monitor for Reports {
+        fn hash_failed(&self, index: u32) {
+            self.failed.lock().unwrap().push(index);
+        }
+        fn corrupt(&self, source: SocketAddr) {
+            self.blamed.lock().unwrap().push(source);
+        }
+    }
+    let reports = std::sync::Arc::new(Reports::default());
     let output = NamedTempFile::new()?;
     let (attempt, attempted) = mpsc::channel();
     let (ready, backup_ready) = mpsc::channel();
     let corrupt = matches!(fault, Fault::Corrupt);
     let mut config = options();
+    config.network.monitor = Some(reports.clone());
     if matches!(fault, Fault::Silent) {
         config.request_timeout = Duration::from_millis(350);
     }
@@ -359,6 +374,14 @@ fn failover(fault: Fault) -> io::Result<()> {
     assert_eq!(stats.network_bytes, 4 + wasted);
     assert_eq!(stats.by_peer, [wasted, 4]);
     assert_eq!(stats.hash_failures, u32::from(corrupt));
+    assert_eq!(
+        &*reports.failed.lock().unwrap(),
+        &vec![0; usize::from(corrupt)]
+    );
+    assert_eq!(
+        &*reports.blamed.lock().unwrap(),
+        &vec![stats.addresses[0]; usize::from(corrupt)]
+    );
     Ok(())
 }
 

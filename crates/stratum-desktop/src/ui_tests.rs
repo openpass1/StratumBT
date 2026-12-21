@@ -474,7 +474,12 @@ fn peer_examples(app: &App, first: Row) -> Result<()> {
         name: "Нет подключённых пиров".into(),
         ..Default::default()
     }]));
-    capture(app, "peers-compact")
+    capture(app, "peers-compact")?;
+    let mut retry = app.get_current();
+    retry.peer_integrity = "Ошибок хеша  4   ·   Ждут докачки  2".into();
+    app.get_rows().set_row_data(0, retry.clone());
+    app.set_current(retry);
+    capture(app, "peers-recovery")
 }
 
 fn network_controls(

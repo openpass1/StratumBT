@@ -12,7 +12,7 @@ use shardis_engine::{
     wire::Progress,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::SocketAddr,
     num::NonZeroU32,
@@ -166,6 +166,8 @@ impl Limits {
 struct Latest {
     stats: Snapshot,
     have: Vec<bool>,
+    hash_failures: u32,
+    unrecovered: HashSet<u32>,
     outgoing: Vec<network::Peer>,
     uploads: HashMap<SocketAddr, u64>,
     error: Option<Failure>,
@@ -319,6 +321,8 @@ impl State {
                     totals: Totals::default(),
                 },
                 have: vec![],
+                hash_failures: 0,
+                unrecovered: HashSet::new(),
                 outgoing: vec![],
                 uploads: HashMap::new(),
                 error: None,
@@ -392,6 +396,8 @@ impl State {
         let pool = self.pool.lock().unwrap();
         stats.discovered = pool.addresses.len() as u32;
         stats.sources = Some(Sources {
+            hash_failures: last.hash_failures,
+            unrecovered_pieces: last.unrecovered.len() as u32,
             connecting: last.outgoing.iter().filter(|p| p.connecting).count() as u32,
             ..pool.snapshot(Instant::now())
         });
@@ -432,6 +438,7 @@ impl State {
             // Keep all three views consistent even if the peer disappears
             // before another piece arrives.
             last.have[*index as usize] = true;
+            last.unrecovered.remove(index);
             last.stats.file_progress[files.clone()]
                 .copy_from_slice(&p.file_progress[files.clone()]);
             self.received.lock().unwrap().remove(index);
@@ -608,6 +615,11 @@ impl Monitor for State {
             .get(&addr)
             .is_none_or(|until| *until <= Instant::now())
     }
+    fn hash_failed(&self, index: u32) {
+        let mut last = self.latest.lock().unwrap();
+        last.hash_failures = last.hash_failures.saturating_add(1);
+        last.unrecovered.insert(index);
+    }
     fn corrupt(&self, source: SocketAddr) {
         let mut pool = self.pool.lock().unwrap();
         let bad = &mut pool.quarantine;
@@ -735,6 +747,52 @@ fn candidate_rotation_preserves_the_next_address_after_eviction() {
     assert_eq!(round[0], list[8]);
     assert_eq!(round, [&list[8..], &list[1..8]].concat());
     assert_eq!(state.snapshot().unwrap().discovered, 256);
+}
+
+#[test]
+fn rejected_network_checks_track_distinct_unrecovered_pieces_across_groups() {
+    let new_run = || State::new(Scope::Loopback, Arc::default(), 64);
+    let state = new_run();
+    let counters = |s: &State| {
+        let sources = s.snapshot().unwrap().sources.unwrap();
+        (
+            sources.hash_failures,
+            sources.unrecovered_pieces,
+            sources.quarantined,
+        )
+    };
+    let mut p = Progress {
+        have: vec![false; 3],
+        file_progress: vec![0],
+        ..Default::default()
+    };
+    state.progress(&p);
+    state.group_started();
+    assert_eq!(counters(&state), (0, 0, 0));
+    state.hash_failed(0);
+    state.hash_failed(0);
+    state.hash_failed(2);
+    assert_eq!(counters(&state), (3, 2, 0));
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    state.extend(&[addr]);
+    state.corrupt(addr);
+    state.retry_delay(1);
+    state.group_started();
+    assert_eq!(counters(&state), (3, 2, 1));
+    for (index, outstanding) in [(1, 2), (0, 1), (2, 0)] {
+        p.change = Some((index, 0..1));
+        state.progress(&p);
+        assert_eq!(counters(&state), (3, outstanding, 1));
+    }
+    state
+        .pool
+        .lock()
+        .unwrap()
+        .quarantine
+        .insert(addr, Instant::now());
+    assert_eq!(counters(&state), (3, 0, 0));
+    assert_eq!(counters(&new_run()), (0, 0, 0));
 }
 
 #[test]

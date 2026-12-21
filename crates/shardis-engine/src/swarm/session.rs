@@ -636,7 +636,10 @@ impl<'a> Session<'a> {
                 let sources = std::mem::take(&mut self.contributors[index as usize]);
                 let older = std::mem::take(&mut self.prior_sources[index as usize]);
                 if !valid {
-                    self.stats.hash_failures += 1;
+                    self.stats.hash_failures = self.stats.hash_failures.saturating_add(1);
+                    if let Some(monitor) = &self.network.monitor {
+                        monitor.hash_failed(index);
+                    }
                     if !older && sources.count_ones() == 1 {
                         if let Some(monitor) = &self.network.monitor {
                             monitor

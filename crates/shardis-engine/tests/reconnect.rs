@@ -33,6 +33,7 @@ struct Trace {
     lost_with_payload: bool,
     delays: Vec<u32>,
     corrupt: Vec<SocketAddr>,
+    rejected: Vec<u32>,
 }
 
 struct Host {
@@ -136,6 +137,10 @@ impl Monitor for Host {
         trace.events.push("retry");
         trace.delays.push(failures);
         (trace.delays.len() == 1).then_some(Duration::ZERO)
+    }
+
+    fn hash_failed(&self, index: u32) {
+        self.trace.lock().unwrap().rejected.push(index);
     }
 
     fn corrupt(&self, addr: SocketAddr) {
@@ -283,6 +288,10 @@ fn exercise(pieces: usize, piece_size: usize, bad_first_block: bool) -> io::Resu
     assert!(
         trace.corrupt.is_empty(),
         "misattributed a mixed-source failure"
+    );
+    assert_eq!(
+        trace.rejected,
+        if bad_first_block { vec![0] } else { vec![] }
     );
     let end_a = pieces + usize::from(piece_size == BLOCK);
     assert_eq!(trace.exhausted, [(end_a, 1)]);

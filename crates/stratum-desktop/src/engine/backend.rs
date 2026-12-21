@@ -38,6 +38,10 @@ pub enum Phase {
 pub struct Sources {
     pub connecting: u32,
     pub quarantined: u32,
+    /// Network checks rejected during this run, including repeated failures.
+    pub hash_failures: u32,
+    /// Distinct failed pieces still waiting for a successful full check.
+    pub unrecovered_pieces: u32,
     pub groups: u32,
     /// Seconds until another attempt, zero while awaiting new candidates.
     pub retry_in: Option<u64>,

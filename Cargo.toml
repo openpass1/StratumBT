@@ -9,7 +9,7 @@ exclude = ["vendor/librqbit-tracker-comms"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0-alpha.25"
+version = "0.2.0-alpha.26"
 edition = "2024"
 publish = false
 
