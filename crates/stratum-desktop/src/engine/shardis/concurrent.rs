@@ -1,4 +1,5 @@
 //! Download and serve five distinct v1 torrents on loopback with one or five slots.
+mod churn;
 use std::{
     fs,
     num::NonZeroU32,

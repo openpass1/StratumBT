@@ -84,8 +84,8 @@ pub(super) struct Fixture {
     pub(super) key: String,
     pub(super) path: std::path::PathBuf,
     pub(super) data: Vec<u8>,
-    hash: [u8; 20],
-    listener: TcpListener,
+    pub(super) hash: [u8; 20],
+    pub(super) listener: TcpListener,
 }
 
 pub(super) async fn add_fixture(
