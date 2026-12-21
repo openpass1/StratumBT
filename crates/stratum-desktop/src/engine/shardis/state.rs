@@ -201,7 +201,9 @@ pub(super) enum Discovery {
 // The pool never takes the snapshot lock and never waits on the network.
 #[derive(Default)]
 struct Pool {
+    // Keep arrival order for eviction, independent of the next poll.
     addresses: Vec<SocketAddr>,
+    cursor: usize,
     quarantine: HashMap<SocketAddr, Instant>,
     sources: Sources,
     retry_at: Option<Instant>,
@@ -227,6 +229,7 @@ impl Pool {
             }
             if self.addresses.len() == 256 {
                 self.addresses.remove(0);
+                self.cursor = self.cursor.saturating_sub(1);
             }
             self.addresses.push(addr);
         }
@@ -540,20 +543,35 @@ impl Monitor for State {
             .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
     }
     fn candidates(&self) -> Vec<SocketAddr> {
+        self.additional_candidates(&[], 8)
+    }
+    fn additional_candidates(&self, attempted: &[SocketAddr], limit: usize) -> Vec<SocketAddr> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let mut pool = self.pool.lock().unwrap();
         pool.quarantine.retain(|_, until| *until > Instant::now());
         let mut result = Vec::new();
-        let mut count = 0;
-        for addr in &pool.addresses {
-            count += 1;
-            if !pool.quarantine.contains_key(addr) {
-                result.push(*addr);
+        // Leave the cursor at len until the next poll. Newly appended
+        // addresses then get a turn before wrapping to old ones.
+        for _ in 0..pool.addresses.len() {
+            if pool.cursor == pool.addresses.len() {
+                pool.cursor = 0;
             }
-            if result.len() == 8 {
+            let addr = pool.addresses[pool.cursor];
+            pool.cursor += 1;
+            if pool.quarantine.contains_key(&addr)
+                || attempted.iter().any(|old| {
+                    *old == addr || (self.scope == Scope::Public && old.ip() == addr.ip())
+                })
+            {
+                continue;
+            }
+            result.push(addr);
+            if result.len() == limit.min(8) {
                 break;
             }
         }
-        pool.addresses.rotate_left(count);
         result
     }
     fn allows_candidate(&self, addr: SocketAddr) -> bool {
@@ -673,6 +691,67 @@ fn fresh_discovery_replaces_exhausted_candidates_with_a_bounded_pool() {
         peers.extend(state.candidates());
     }
     assert_eq!(peers, &list[14..]);
+}
+
+#[test]
+fn candidate_rotation_preserves_the_next_address_after_eviction() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let list = (1..=257)
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .collect::<Vec<_>>();
+    state.extend(&list[..256]);
+    assert_eq!(state.candidates(), list[..8]);
+    state.discovery(Discovery::Tracker, Some(&list[256..]));
+    let round: Vec<_> = (0..32).flat_map(|_| state.candidates()).collect();
+    assert_eq!(round[0], list[8]);
+    assert_eq!(round, [&list[8..], &list[1..8]].concat());
+    assert_eq!(state.snapshot().unwrap().discovered, 256);
+}
+
+#[test]
+fn candidate_rotation_sees_a_new_tail_before_wrapping_even_with_quarantine() {
+    let list = (1..=10)
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .collect::<Vec<_>>();
+    for skip in [0, 1] {
+        let state = State::new(Scope::Loopback, Arc::default(), 64);
+        if skip == 1 {
+            state.corrupt(list[0]);
+        }
+        state.extend(&list[..8 + skip]);
+        assert_eq!(state.candidates(), list[skip..8 + skip]);
+        state.discovery(Discovery::Dht, Some(&list[9..]));
+        let next = state.candidates();
+        assert_eq!(next[0], list[9]);
+        assert_eq!(&next[1..], &list[skip..7 + skip]);
+    }
+}
+
+#[test]
+fn candidate_rotation_does_not_consume_unused_slots_after_peer_exchange() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let list = (1..=12)
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .collect::<Vec<_>>();
+    state.extend(&list);
+    assert!(state.additional_candidates(&[], 0).is_empty());
+    assert_eq!(state.additional_candidates(&[], 2), list[..2]);
+    assert_eq!(state.candidates(), list[2..10]);
+}
+
+#[test]
+fn candidate_rotation_skips_a_whole_batch_of_attempted_peers() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let list = (1..=18)
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .collect::<Vec<_>>();
+    state.extend(&list[..17]);
+    assert_eq!(state.candidates(), list[..8]);
+    assert_eq!(state.additional_candidates(&list[..8], 8), list[8..16]);
+    assert_eq!(state.additional_candidates(&list[..16], 8), list[16..17]);
+    state.discovery(Discovery::Tracker, Some(&list[17..]));
+    assert_eq!(state.additional_candidates(&list[..17], 8), list[17..]);
+    assert!(state.additional_candidates(&list, 8).is_empty());
 }
 
 #[test]

@@ -315,14 +315,8 @@ impl<'a> Session<'a> {
             let periodic = published.elapsed() >= Duration::from_millis(500);
             if periodic {
                 published = Instant::now();
-                if self.peers.len() < super::MAX_PEERS
-                    && let Some(monitor) = &self.network.monitor
-                {
-                    self.discover(monitor.candidates(), meta, sender);
-                }
             }
-            self.publish(periodic);
-            let active = self.peers.iter().any(|p| !p.closed);
+            let mut active = self.peers.iter().any(|p| !p.closed);
             let pending = disk.pending();
             self.stats.peak_disk_jobs = self.stats.peak_disk_jobs.max(pending);
             // Contributor masks use a unique bit per peer until every disk
@@ -336,6 +330,24 @@ impl<'a> Session<'a> {
                     .monitor
                     .as_ref()
                     .is_some_and(|m| m.request_schedule().is_some() || m.can_request());
+            // A whole batch can fail its handshakes before the next periodic
+            // discovery tick. Publish those failures, then try unused slots
+            // once. After any payload, keep the normal revalidation boundary.
+            let refill = !active && pending == 0 && self.stats.by_peer.iter().all(|&n| n == 0);
+            if !stalled
+                && ((active && periodic) || refill)
+                && self.peers.len() < super::MAX_PEERS
+                && let Some(monitor) = self.network.monitor.clone()
+            {
+                if refill {
+                    self.publish(false);
+                }
+                let slots = (super::MAX_PEERS - self.peers.len()).min(8);
+                let candidates = monitor.additional_candidates(&self.stats.addresses, slots);
+                clock.check()?;
+                active |= self.discover(candidates, meta, sender) > 0;
+            }
+            self.publish(periodic);
             if (!active || stalled) && pending == 0 {
                 return Ok(Outcome::Exhausted(self.last_error.take().unwrap_or_else(
                     || io::Error::new(ErrorKind::UnexpectedEof, "no peers left for missing pieces"),

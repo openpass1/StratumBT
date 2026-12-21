@@ -203,6 +203,13 @@ pub trait Monitor: Send + Sync {
     fn candidates(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
+    /// Additional candidates within a running group. Hosts that rotate a
+    /// bounded pool can skip previously attempted peers before batching.
+    /// The limit hints how many slots remain. The coordinator still
+    /// independently checks all offers.
+    fn additional_candidates(&self, _attempted: &[SocketAddr], _limit: usize) -> Vec<SocketAddr> {
+        self.candidates()
+    }
     /// A peer group stopped making progress. All of its sockets and
     /// outstanding disk work have been drained before this notification.
     fn exhausted(&self) {}

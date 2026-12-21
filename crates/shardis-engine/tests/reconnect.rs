@@ -30,6 +30,7 @@ struct Trace {
     revalidated: Vec<(usize, usize)>,
     discovery: [Option<usize>; 2],
     exhausted: Vec<(usize, usize)>,
+    lost_with_payload: bool,
     delays: Vec<u32>,
     corrupt: Vec<SocketAddr>,
 }
@@ -96,6 +97,11 @@ impl Monitor for Host {
 
     fn peers(&self, peers: &[Peer]) {
         let mut trace = self.trace.lock().unwrap();
+        if peers.iter().any(|p| p.received > 0)
+            && peers.iter().all(|p| !p.connected && !p.connecting)
+        {
+            trace.lost_with_payload = true;
+        }
         if peers.is_empty() {
             trace.events.push("drained");
         } else if peers[0].connecting && trace.events.last() != Some(&"connecting") {
@@ -109,6 +115,9 @@ impl Monitor for Host {
 
     fn candidates(&self) -> Vec<SocketAddr> {
         let mut trace = self.trace.lock().unwrap();
+        // Once peer A has delivered data the next group must cross
+        // exhausted / retry / revalidate even if a new peer is available.
+        assert!(!trace.lost_with_payload || !trace.exhausted.is_empty());
         let batch = usize::from(!trace.exhausted.is_empty());
         let count = trace.reads.len();
         trace.discovery[batch].get_or_insert(count);
