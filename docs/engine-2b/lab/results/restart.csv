@@ -1,0 +1,13 @@
+attempt,fastresume,changed,disk_equal,progress_bytes,finished
+1,false,false,true,24601,true
+1,false,true,false,0,false
+1,true,false,true,24601,true
+1,true,true,false,24601,true
+2,false,false,true,24601,true
+2,false,true,false,0,false
+2,true,false,true,24601,true
+2,true,true,false,24601,true
+3,false,false,true,24601,true
+3,false,true,false,0,false
+3,true,false,true,24601,true
+3,true,true,false,24601,true

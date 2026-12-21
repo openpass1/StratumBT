@@ -1,0 +1,10 @@
+attempt,mode,disk_equal,progress_bytes,finished,state,error,peer_seen_after_gate
+1,control,true,24601,true,Live,None,false
+1,pause_resume,true,0,false,Live,None,true
+1,remove_recheck,true,24601,true,Paused,None,false
+2,control,true,24601,true,Live,None,false
+2,pause_resume,true,0,false,Live,None,true
+2,remove_recheck,true,24601,true,Paused,None,false
+3,control,true,24601,true,Live,None,false
+3,pause_resume,true,0,false,Live,None,true
+3,remove_recheck,true,24601,true,Paused,None,false
