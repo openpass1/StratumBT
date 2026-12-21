@@ -59,12 +59,18 @@ impl Piece {
 }
 
 pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<Audit> {
+    let check_cancel = || -> Result<()> {
+        ensure!(!cancel.load(Ordering::Relaxed), "Проверка отменена");
+        Ok(())
+    };
+    check_cancel()?;
     super::check_source(t, cache)?;
     let (meta, bytes) = Meta::load(t)?;
     let info = librqbit::torrent_from_bytes(&bytes)?.info.data.validate()?;
     let size = u64::from(info.info().piece_length);
     let mut wanted = vec![false; info.info().pieces.as_ref().len() / 20];
     for (i, f) in info.iter_file_details_ext().enumerate() {
+        check_cancel()?;
         if !f.details.attrs().padding && selected(&t.files, i as u32) && f.details.len > 0 {
             wanted
                 .get_mut(f.pieces_usize())
@@ -79,7 +85,7 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
     let mut buf = vec![0u8; 128 * 1024];
     let mut files = meta.files.iter();
     for (i, f) in info.iter_file_details_ext().enumerate() {
-        ensure!(!cancel.load(Ordering::Relaxed), "Проверка отменена");
+        check_cancel()?;
         let id = i as u32;
         let padding = f.details.attrs().padding;
         let chosen = !padding && selected(&t.files, id);
@@ -122,6 +128,7 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
         }
         let mut pos = f.offset;
         while pos < end {
+            check_cancel()?;
             let n = (pos / size) as usize;
             let boundary = (n as u64 + 1) * size;
             let next = boundary.min(end);
@@ -143,7 +150,7 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
                     piece.readable = false;
                 }
                 while piece.readable && pos < next {
-                    ensure!(!cancel.load(Ordering::Relaxed), "Проверка отменена");
+                    check_cancel()?;
                     let count = (next - pos).min(buf.len() as u64) as usize;
                     if let Some((file, _)) = &mut reader {
                         file.read_exact(&mut buf[..count])?;
