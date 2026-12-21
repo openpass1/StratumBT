@@ -16,6 +16,7 @@ mod state;
 mod sustained;
 
 use std::{
+    collections::HashMap,
     io,
     net::{Ipv4Addr, SocketAddr, TcpListener},
     num::NonZeroU32,
@@ -51,6 +52,10 @@ use state::{Limits, State};
 pub(super) struct Session {
     pub scope: Scope,
     limits: Arc<Limits>,
+    // Only stopped torrents need a snapshot, keyed by the torrent, not
+    // the short-lived RunId. Never persist peer addresses in SQLite.
+    quarantines: HashMap<String, state::Quarantine>,
+    cleanup_at: Instant,
 }
 
 fn listen(scope: Scope) -> io::Result<TcpListener> {
@@ -137,13 +142,38 @@ impl Session {
                 Scope::Public
             },
             limits: Arc::default(),
+            quarantines: HashMap::new(),
+            cleanup_at: Instant::now(),
         }
+    }
+    pub(super) fn remember_quarantine(&mut self, task: &Task) {
+        // The worker has joined. Preserve the original Instant deadlines,
+        // even if a queue retry or interrupted start happens immediately.
+        let blocked = task.state.quarantine();
+        if blocked.is_empty() {
+            self.forget(&task.key);
+        } else {
+            self.quarantines.insert(task.key.clone(), blocked);
+        }
+    }
+    pub(super) fn expire_quarantines(&mut self, now: Instant) {
+        if self.quarantines.is_empty() || now < self.cleanup_at {
+            return;
+        }
+        self.cleanup_at = now + Duration::from_secs(30);
+        self.quarantines.retain(|_, blocked| {
+            blocked.retain(|_, until| *until > now);
+            !blocked.is_empty()
+        });
+    }
+    pub(super) fn forget(&mut self, key: &str) {
+        self.quarantines.remove(key);
     }
     pub fn limits(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
         self.limits.set(down, up);
     }
     pub fn start(
-        &self,
+        &mut self,
         t: &Torrent,
         meta: &Meta,
         bytes: &[u8],
@@ -161,6 +191,9 @@ impl Session {
             self.limits.clone(),
             torrent.info.length(),
         ));
+        if let Some(blocked) = self.quarantines.get(&t.key) {
+            state.restore_quarantine(blocked);
+        }
         state.extend(peers);
         let shared = state.clone();
         let (tx, rx) = mpsc::channel();
@@ -180,8 +213,11 @@ impl Session {
                     shared.fail(format!("Shardis · {e}"));
                 }
             })?;
+        // A failed spawn leaves the saved deadlines in the session.
+        self.forget(&t.key);
         Ok((
             Task {
+                key: t.key.clone(),
                 state,
                 tx,
                 join: Mutex::new(Some(join)),
@@ -194,6 +230,7 @@ impl Session {
 }
 
 pub(super) struct Task {
+    key: String,
     state: Arc<State>,
     tx: mpsc::Sender<()>,
     join: Mutex<Option<thread::JoinHandle<()>>>,

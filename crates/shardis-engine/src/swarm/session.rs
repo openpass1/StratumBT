@@ -54,6 +54,8 @@ struct Peer {
     task: JoinHandle<()>,
     have: Vec<bool>,
     unchoked: bool,
+    // Consecutive CHOKEs that actually revoked outstanding requests.
+    refusals: u8,
     closed: bool,
     connected: bool,
 }
@@ -125,6 +127,7 @@ impl<'a> Session<'a> {
             task,
             have: vec![false; self.have.len()],
             unchoked: false,
+            refusals: 0,
             closed: false,
             connected: false,
         });
@@ -431,8 +434,7 @@ impl<'a> Session<'a> {
 
             // The global limit must not hide a stalled peer. Deduct only
             // time spent waiting for our own turn with no outstanding work.
-            let waiting_since =
-                (turn.waiting() && pending == 0 && !self.picker.has_requests()).then(Instant::now);
+            let waiting_since = (pending == 0 && self.discount_wait(&turn)).then(Instant::now);
             timer_only = false;
             tokio::select! {
                 _ = turn.ready(), if turn.waiting() => {}
@@ -482,14 +484,35 @@ impl<'a> Session<'a> {
         Ok(Outcome::Complete)
     }
 
+    fn discount_wait(&self, turn: &network::Turn) -> bool {
+        // A denied reservation leaves the cursor at the selected peer.
+        // Allow a normal CHOKE. Repeatedly revoking granted requests with
+        // no payload must not turn the next rate wait into endless credit.
+        turn.waiting() && !self.picker.has_requests() && self.peers[self.cursor].refusals < 2
+    }
+
+    fn choke(&mut self, id: usize) {
+        let peer = &mut self.peers[id];
+        if self.picker.in_flight(id) != 0 {
+            peer.refusals = peer.refusals.saturating_add(1);
+        }
+        peer.unchoked = false;
+        self.picker.choke(id);
+    }
+
     // One reservation per peer per pass. Both the total number of requests
     // and each connection's window are bounded.
     fn assign(&mut self, now: u64, timeout: u64, turn: &mut network::Turn) {
         let n = self.peers.len();
         let in_flight = (0..n).map(|id| self.picker.in_flight(id)).sum::<usize>();
         let mut budget = MAX_REQUESTS.saturating_sub(in_flight);
-        for _ in 0..WINDOW {
+        // Give useful alternatives the next grant before retrying a peer
+        // that repeatedly revoked requests. A handshake or UNCHOKE alone
+        // does not qualify. The picker must actually find a usable block.
+        let mut retry_refused = false;
+        for _ in 0..=WINDOW {
             let before = budget;
+            let mut skipped = false;
             for _ in 0..n {
                 if budget == 0 {
                     *turn = network::Turn::default();
@@ -499,6 +522,10 @@ impl<'a> Session<'a> {
                 self.cursor = (id + 1) % n;
                 let p = &self.peers[id];
                 if p.closed || !p.unchoked {
+                    continue;
+                }
+                if !retry_refused && p.refusals >= 2 {
+                    skipped = true;
                     continue;
                 }
                 // Obtain a queue slot before choosing or charging a block.
@@ -524,7 +551,12 @@ impl<'a> Session<'a> {
                 budget -= 1;
             }
             if budget == before {
-                break;
+                if !skipped {
+                    break;
+                }
+                // One extra pass allows falling back without reducing
+                // the window when there is no alternative.
+                retry_refused = true;
             }
         }
         // Choked, no useful pieces, or every window full.
@@ -586,10 +618,7 @@ impl<'a> Session<'a> {
                 }
                 self.peers[id].have[i as usize] = true;
             }
-            Event::Choke => {
-                self.peers[id].unchoked = false;
-                self.picker.choke(id);
-            }
+            Event::Choke => self.choke(id),
             Event::Unchoke => {
                 self.peers[id].unchoked = true;
                 self.picker.unchoke(id);
@@ -601,6 +630,7 @@ impl<'a> Session<'a> {
                     if let Some(other) = cancel {
                         let _ = self.peers[other].commands.try_send(Command::Cancel(b));
                     }
+                    self.peers[id].refusals = 0;
                     self.contributors[b.index as usize] |= 1u32 << id;
                     disk.write(ticket, data)?;
                     self.last_block = Instant::now();

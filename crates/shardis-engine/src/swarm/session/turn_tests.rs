@@ -53,6 +53,7 @@ impl<'a> Pair<'a> {
                 task: tokio::spawn(async {}),
                 have: vec![true],
                 unchoked: true,
+                refusals: 0,
                 closed: false,
                 connected: true,
             });
@@ -79,8 +80,7 @@ impl<'a> Pair<'a> {
     }
 
     fn choke(&mut self, id: usize) {
-        self.session.peers[id].unchoked = false;
-        self.session.picker.choke(id);
+        self.session.choke(id);
     }
 }
 
@@ -118,4 +118,34 @@ async fn choke_moves_work_without_revoking_the_other_peers_flight() {
     pair.session.assign(3, 1_000, &mut pair.turn);
     assert!(!pair.turn.waiting());
     assert!(pair.session.picker.expired(u64::MAX).is_empty());
+}
+
+#[tokio::test]
+async fn repeated_refusals_only_cancel_wait_credit_for_the_refusing_peer() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::new(&mut have, &mut stats);
+    pair.choke(1);
+    for refusal in 1..=2 {
+        pair.grant(refusal, 0);
+        pair.choke(0);
+        pair.choke(0); // a redundant CHOKE cancels no additional work
+        assert_eq!(pair.session.peers[0].refusals, refusal as u8);
+        pair.session.picker.unchoke(0);
+        pair.session.peers[0].unchoked = true;
+        pair.session.assign(refusal, 1_000, &mut pair.turn);
+        assert!(pair.turn.waiting());
+        assert_eq!(pair.session.discount_wait(&pair.turn), refusal == 1);
+    }
+    // A is still unchoked. B must have a useful piece before its
+    // presence can protect the slot, then B must get the next grant.
+    pair.session.picker.unchoke(1);
+    pair.session.peers[1].unchoked = true;
+    pair.session.picker.update(1, &[false]);
+    pair.session.assign(3, 1_000, &mut pair.turn);
+    assert!(!pair.session.discount_wait(&pair.turn));
+    pair.session.picker.update(1, &[true]);
+    pair.session.assign(4, 1_000, &mut pair.turn);
+    assert!(pair.session.discount_wait(&pair.turn));
+    pair.grant(5, 1);
 }

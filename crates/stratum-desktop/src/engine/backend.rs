@@ -119,7 +119,7 @@ impl Backend {
     }
 
     pub async fn start(
-        &self,
+        &mut self,
         t: &Torrent,
         meta: &Meta,
         bytes: Vec<u8>,
