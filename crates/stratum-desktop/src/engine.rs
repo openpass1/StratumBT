@@ -41,15 +41,31 @@ struct Limits {
 
 struct Active {
     handle: Running,
+    // Retain an invalidation across an interrupted stop/join.
+    invalidated: Option<String>,
     latest: Option<Snapshot>,
     ssd: bool,
     handles: crate::handles::Handles,
 }
 
+#[derive(Clone)]
+enum Failure {
+    Transfer(String),
+    Invalidated(String),
+}
+
+impl Failure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Transfer(message) | Self::Invalidated(message) => message,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FinalState {
     verified: Option<u64>,
-    failure: Option<String>,
+    failure: Option<Failure>,
 }
 
 fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
@@ -215,8 +231,11 @@ impl Engine {
         self.integrity.shutdown().await;
         for (run, terminating) in runs {
             let last = self.release(run).await?;
-            if terminating && last.failure.is_some() {
-                let report = terminal(last.verified, last.failure);
+            if let Some(Failure::Invalidated(reason)) = last.failure {
+                self.pending
+                    .push_back(Input::Report(run, Report::Invalidated(reason)));
+            } else if terminating && let Some(Failure::Transfer(reason)) = last.failure {
+                let report = terminal(last.verified, Some(reason));
                 self.pending.push_back(Input::Report(run, report));
             } else if let Some(downloaded) = last.verified
                 && let Some(entry) = self
@@ -403,6 +422,7 @@ impl Engine {
         self.meta.insert(t.key.clone(), Arc::new(meta));
         Ok(Active {
             handle,
+            invalidated: None,
             handles,
             latest: None,
             ssd,
@@ -420,8 +440,15 @@ impl Engine {
             handle => self.integrated_checkpoint(run, handle),
         };
         active.handle.stop().await?;
+        // The disk worker may already have finished the last piece before
+        // the next tick. Do not checkpoint bytes from a changed release.
+        let changed = active
+            .latest
+            .as_ref()
+            .filter(|s| s.phase != Phase::Checking && !s.finished)
+            .and_then(|_| active.handles.validate_released().err());
         active.handles.close();
-        let last = match &active.handle {
+        let mut last = match &active.handle {
             Running::Shardis(task) => FinalState {
                 verified: task.last_verified(),
                 failure: task.failure(),
@@ -431,14 +458,24 @@ impl Engine {
                 failure: None,
             },
         };
-        self.active.remove(&run);
+        if let Some(reason) = self
+            .active
+            .remove(&run)
+            .and_then(|a| a.invalidated)
+            .or_else(|| changed.map(|error| format!("{error:#}")))
+        {
+            last.failure = Some(Failure::Invalidated(reason));
+        }
         Ok(last)
     }
 
     async fn end_run(&mut self, run: RunId, failure: Option<String>) -> Result<()> {
         let last = self.release(run).await?;
-        self.pending
-            .push_back(Input::Report(run, terminal(last.verified, failure)));
+        let report = match last.failure {
+            Some(Failure::Invalidated(reason)) => Report::Invalidated(reason),
+            _ => terminal(last.verified, failure),
+        };
+        self.pending.push_back(Input::Report(run, report));
         Ok(())
     }
 
@@ -583,9 +620,19 @@ impl Engine {
                     checkpoint::selected_bytes(meta, entry, &s)
                         .context("Движок вернул неполные сведения о файлах")?
                 };
-                active
-                    .handles
-                    .finish_verified(s.finished, &s.file_progress)?;
+                // Recheck earlier releases once at completion. Reopening
+                // a whole directory on every seeding tick would hold up
+                // every other job and interfere with access to ready files.
+                let already_finished = active
+                    .latest
+                    .as_ref()
+                    .is_some_and(|old| old.phase != Phase::Checking && old.finished);
+                if (!s.finished || !already_finished)
+                    && let Err(error) = active.handles.finish_verified(s.finished, &s.file_progress)
+                {
+                    active.invalidated = Some(format!("{error:#}"));
+                    return Err(error);
+                }
                 Ok((s, downloaded))
             });
             let (stats, downloaded) = match stats {

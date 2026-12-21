@@ -98,12 +98,8 @@ pub(super) fn serve(
                             // failure stop other uploads of valid data.
                             if let Err(error) = result
                                 && DiskVerified::is_source_error(&error)
-                                && !state.stop.load(Ordering::Acquire)
                             {
-                                state.fail(format!(
-                                    "Shardis · Не удалось проверить файлы раздачи. {error}"
-                                ));
-                                state.stop.store(true, Ordering::Release);
+                                source_failed(state, error);
                             }
                             connected
                         })?;
@@ -133,4 +129,30 @@ pub(super) fn serve(
         }
         result
     })
+}
+
+// A concurrent Stop interrupts the disk adapter between reads. It must
+// neither manufacture a source failure nor mask an actual checksum error.
+fn source_failed(state: &State, error: io::Error) {
+    if error.kind() == ErrorKind::Interrupted && state.stop.load(Ordering::Acquire) {
+        return;
+    }
+    state.invalidate_source(format!(
+        "Shardis · Не удалось проверить файлы раздачи. {error}"
+    ));
+    state.stop.store(true, Ordering::Release);
+}
+
+#[test]
+fn a_concurrent_stop_masks_only_interrupted_reads() {
+    let state = State::new(Scope::Loopback, Default::default(), 1);
+    state.stop.store(true, Ordering::Release);
+    source_failed(&state, ErrorKind::Interrupted.into());
+    assert!(state.failure().is_none());
+    source_failed(&state, ErrorKind::InvalidData.into());
+    state.fail("cancelled".into());
+    assert!(matches!(
+        state.failure(),
+        Some(crate::engine::Failure::Invalidated(_))
+    ));
 }

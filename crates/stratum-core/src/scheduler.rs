@@ -223,6 +223,16 @@ impl State {
                         // connect to peers again. Reconcile will restart it.
                     }
                     Report::Stopped if run.stopping => entry.run = None,
+                    Report::Invalidated(reason) => {
+                        entry.job.complete = false;
+                        *entry.job.transfer_counter() = 0;
+                        // An explicit Stop takes priority, but it must not
+                        // restore a stale completion flag or byte count.
+                        if entry.job.intent != Intent::Stopped {
+                            entry.job.intent = Intent::Failed(reason);
+                        }
+                        entry.run = None;
+                    }
                     Report::Failed(reason) => {
                         if !run.stopping {
                             entry.job.intent = Intent::Failed(reason);
