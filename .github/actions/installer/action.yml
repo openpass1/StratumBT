@@ -1,0 +1,22 @@
+name: Build and verify Windows setup
+description: Package the Release client and exercise file activation in a disposable Windows profile
+runs:
+  using: composite
+  steps:
+    - name: Locate Inno Setup
+      shell: pwsh
+      run: |
+        if (!(Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and
+            !(Test-Path "${env:ProgramFiles(x86)}/Inno Setup */ISCC.exe") -and
+            !(Test-Path "$env:ProgramFiles/Inno Setup */ISCC.exe")) {
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+        }
+    - name: Compile the per-user installer
+      shell: pwsh
+      run: ./installer/build.ps1
+    - name: Check shell activation, existing session, association changes and uninstall
+      shell: pwsh
+      env:
+        SHARDIS_RUNNER: ${{ runner.environment }}
+      run: ./.github/scripts/test-installer.ps1

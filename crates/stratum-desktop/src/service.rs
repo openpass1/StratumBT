@@ -30,7 +30,7 @@ pub enum Command {
     Select(String),
     Tab(i32),
     Filter(i32),
-    Inspect(Source),
+    Inspect(Source, i32),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
     Sort(i32),
@@ -54,7 +54,7 @@ struct Worker {
     view: View,
     pending: Option<Preview>,
     replacement: Option<Plan>,
-    previews: JoinSet<Result<Preview>>,
+    previews: JoinSet<(i32, Result<Preview>)>,
     checks: JoinSet<Result<Option<Update>>>,
     update: Option<Update>,
     downloads: JoinSet<Result<update::Package>>,
@@ -103,7 +103,7 @@ impl Worker {
         });
     }
 
-    fn preview(&mut self, result: Result<Preview>) {
+    fn preview(&mut self, request: i32, result: Result<Preview>) {
         match result {
             Ok(p) => {
                 let title = p.meta.name.clone();
@@ -127,7 +127,7 @@ impl Worker {
                 let name = p.meta.folder_name();
                 self.pending = Some(p);
                 let _ = self.ui.upgrade_in_event_loop(move |app| {
-                    if app.get_modal() != 2 {
+                    if app.get_modal() != 2 || app.get_preview_request() != request {
                         return;
                     }
                     app.set_incoming(title.into());
@@ -140,12 +140,12 @@ impl Worker {
                 });
             }
             Err(e) => {
-                let _ = self.ui.upgrade_in_event_loop(|app| {
-                    if app.get_modal() == 2 {
-                        app.set_modal(1)
+                let _ = self.ui.upgrade_in_event_loop(move |app| {
+                    if app.get_modal() == 2 && app.get_preview_request() == request {
+                        app.set_modal(1);
+                        app.set_error_message(format!("{e:#}").into());
                     }
                 });
-                error(&self.ui, e);
             }
         }
     }
@@ -230,11 +230,12 @@ impl Worker {
                 save = true;
                 close = true;
             }
-            Command::Inspect(source) => {
+            Command::Inspect(source, request) => {
                 self.replacement = None;
                 self.pending = None;
                 self.previews = JoinSet::new();
-                self.previews.spawn(self.engine.preview(source));
+                let preview = self.engine.preview(source);
+                self.previews.spawn(async move { (request, preview.await) });
             }
             Command::Cancel => {
                 self.replacement = None;
@@ -346,7 +347,7 @@ impl Worker {
                     Some(cmd)=>self.command(cmd).await
                 },
                 _=timer.tick()=>{sample=true; self.engine.tick().await},
-                Some(p)=self.previews.join_next(), if !self.previews.is_empty()=>{self.preview(p?);continue},
+                Some(p)=self.previews.join_next(), if !self.previews.is_empty()=>{let (request, result) = p?;self.preview(request, result);continue},
                 Some(c)=self.checks.join_next(), if !self.checks.is_empty()=>{self.checked(c?);continue},
                 Some(d)=self.downloads.join_next(), if !self.downloads.is_empty()=>match d? {
                     Ok(file)=>{
@@ -376,6 +377,8 @@ impl Worker {
 }
 
 pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Command>) -> Exit {
+    #[cfg(windows)]
+    let _documents = crate::launch::pipe::serve(&profile, ui.clone())?;
     let queue = Queue::open(profile.join("queue.sqlite"))?;
     let mut engine = Engine::open(queue, &profile).await?;
     if engine.queue.settings().default_directory.is_none() {

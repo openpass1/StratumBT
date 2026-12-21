@@ -73,6 +73,7 @@ fn desktop_views() -> Result<()> {
     .unwrap();
     let app = App::new()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    bind_documents(&app, tx.clone());
     bind(&app, tx);
     let mut prefs = view::prefs(&stratum_core::Settings::default());
     prefs.folder = r"C:\Downloads".into();
@@ -97,6 +98,34 @@ fn desktop_views() -> Result<()> {
     app.set_magnet("magnet:?tr=private-marker".into());
     app.invoke_cancel();
     assert!(app.get_magnet().is_empty());
+    // Explorer must not replace the current preview or approve any download.
+    app.set_modal(3);
+    assert!(app.invoke_open_document("Один файл.torrent".into()));
+    assert!(app.invoke_open_document("Второй.TORRENT".into()));
+    app.invoke_next_document();
+    assert_eq!(app.get_modal(), 3);
+    assert!(rx.try_recv().is_err());
+    let mut previous = app.get_preview_request();
+    for file in ["Один файл.torrent", "Второй.TORRENT"] {
+        app.invoke_cancel();
+        assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+        app.set_pending_action(true);
+        app.invoke_next_document();
+        assert!(rx.try_recv().is_err());
+        app.set_pending_action(false);
+        app.invoke_next_document();
+        assert_eq!(app.get_modal(), 2);
+        let Ok(Command::Inspect(Source::File(path), request)) = rx.try_recv() else {
+            panic!("expected preview");
+        };
+        assert_eq!(path, std::path::Path::new(file));
+        assert_ne!(request, previous);
+        previous = request;
+    }
+    app.invoke_cancel();
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+    assert!(!app.get_waiting_documents());
+    assert!(rx.try_recv().is_err());
     let data = [
         (
             "Ubuntu 24.04.2 LTS",
@@ -558,7 +587,7 @@ fn magnet_without_sources(
     app.set_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into());
     click(app, 665., 390.);
     assert_eq!(app.get_modal(), 2);
-    let Ok(Command::Inspect(source)) = rx.try_recv() else {
+    let Ok(Command::Inspect(source, _)) = rx.try_recv() else {
         panic!("magnet was not submitted");
     };
     let runtime = tokio::runtime::Builder::new_current_thread()

@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod launch;
 mod locks;
 mod service;
 mod view;
@@ -37,7 +38,9 @@ fn selection(app: &App) {
 fn inspect(app: &App, tx: &Sender, source: Source) {
     app.set_error_message("".into());
     app.set_modal(2);
-    let _ = tx.send(Command::Inspect(source));
+    let request = app.get_preview_request().wrapping_add(1);
+    app.set_preview_request(request);
+    let _ = tx.send(Command::Inspect(source, request));
 }
 
 fn show_in_explorer(path: &str, select: bool) -> Result<()> {
@@ -352,6 +355,52 @@ fn bind(app: &App, tx: Sender) {
     });
 }
 
+fn restore(app: &App) {
+    let _ = app.show();
+    app.window().with_winit_window(|w| {
+        w.set_minimized(false);
+        w.focus_window();
+    });
+}
+
+fn bind_documents(app: &App, tx: Sender) {
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+    let waiting = Rc::new(RefCell::new(VecDeque::<std::path::PathBuf>::new()));
+    let documents = waiting.clone();
+    let weak = app.as_weak();
+    app.on_open_document(move |path| {
+        let Some(app) = weak.upgrade() else {
+            return false;
+        };
+        if app.get_updating() {
+            return false;
+        }
+        restore(&app);
+        if !path.is_empty() {
+            let mut queue = documents.borrow_mut();
+            if queue.len() >= 64 {
+                return false;
+            }
+            queue.push_back(path.as_str().into());
+            app.set_waiting_documents(true);
+        }
+        true
+    });
+    let weak = app.as_weak();
+    app.on_next_document(move || {
+        let Some(app) = weak.upgrade() else { return };
+        if app.get_modal() != 0 || app.get_pending_action() || app.get_updating() {
+            return;
+        }
+        let path = waiting.borrow_mut().pop_front();
+        app.set_waiting_documents(!waiting.borrow().is_empty());
+        if let Some(path) = path {
+            app.set_menu(0);
+            inspect(&app, &tx, Source::File(path));
+        }
+    });
+}
+
 #[cfg(windows)]
 mod tray {
     use super::*;
@@ -374,11 +423,7 @@ mod tray {
         let weak = app.as_weak();
         tray.on_restore(move || {
             if let Some(app) = weak.upgrade() {
-                let _ = app.show();
-                app.window().with_winit_window(|w| {
-                    w.set_minimized(false);
-                    w.focus_window();
-                });
+                restore(&app);
             }
         });
         tray.on_quit(|| {
@@ -410,17 +455,32 @@ fn profile_dir(base: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn run() -> Result<()> {
+    let document = launch::argument(std::env::args_os().skip(1))?;
     let profile = profile_dir(&dirs::data_local_dir().context("Нет папки профиля")?);
     std::fs::create_dir_all(&profile)?;
-    let guard = std::fs::File::create(profile.join("session.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&guard)
-        .context("Shardis уже запущен. Проверьте значок в трее")?;
+    let guard = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(profile.join("session.lock"))?;
+    if let Err(e) = fs2::FileExt::try_lock_exclusive(&guard) {
+        #[cfg(windows)]
+        if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            return launch::pipe::forward(&profile, document.as_deref());
+        }
+        return Err(e).context("Не удалось заблокировать профиль. Проверьте значок Shardis в трее");
+    }
     let app = App::new()?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx.clone());
+    bind_documents(&app, tx.clone());
     #[cfg(windows)]
     let _tray = tray::setup(&app)?;
     app.show()?;
+    if let Some(path) = document {
+        inspect(&app, &tx, Source::File(path));
+    }
     let ui = app.as_weak();
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Runtime::new()

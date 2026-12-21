@@ -1,0 +1,38 @@
+name: Windows installer
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'installer/**'
+      - '.github/actions/installer/**'
+      - '.github/scripts/test-installer.ps1'
+      - '.github/workflows/installer.yml'
+      - 'crates/stratum-desktop/src/launch*'
+      - 'crates/stratum-desktop/src/launch/**'
+      - 'crates/stratum-desktop/src/main.rs'
+      - 'Cargo.toml'
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: ./.github/actions/libtorrent
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo +stable build -p shardis --locked --release
+      - uses: ./.github/actions/installer
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-Setup-Windows-x64
+          path: target/installer/Shardis-*-Setup-x64.exe
+          if-no-files-found: error
+          retention-days: 30

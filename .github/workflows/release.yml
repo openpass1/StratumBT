@@ -26,6 +26,7 @@ jobs:
           "VERSION=$version" >> $env:GITHUB_ENV
       - uses: ./.github/actions/libtorrent
       - run: cargo +stable build -p shardis --locked --release
+      - uses: ./.github/actions/installer
       - name: Prepare a draft for manual review and publication
         shell: pwsh
         env:
@@ -38,4 +39,5 @@ jobs:
           Copy-Item target/release/shardis.exe $compat
           $flags = @('--draft', '--verify-tag', '--generate-notes')
           if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
-          gh release create $env:GITHUB_REF_NAME $asset $compat @flags
+          $setup = "target/installer/Shardis-$env:VERSION-Setup-x64.exe"
+          gh release create $env:GITHUB_REF_NAME $asset $compat $setup @flags
