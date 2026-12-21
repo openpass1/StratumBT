@@ -212,6 +212,7 @@ impl Engine {
             };
             runs.push((run, terminating));
         }
+        self.integrity.shutdown().await;
         for (run, terminating) in runs {
             let last = self.release(run).await?;
             if terminating && last.failure.is_some() {
@@ -444,6 +445,17 @@ impl Engine {
     /// Keep terminal acknowledgements across transient SQLite failures. A new
     /// command may only run once every prior side effect has been consumed.
     pub async fn apply(&mut self, input: Input) -> Result<()> {
+        // A check awaiting a SQLite retry still owns its verified count, but
+        // a newer Stop must supersede its request to resume seeding.
+        if let Input::Stop(target) | Input::Forget(target) = &input {
+            for pending in &mut self.pending {
+                if let Input::Checked { key, seed, .. } = pending
+                    && key == target
+                {
+                    *seed = false;
+                }
+            }
+        }
         self.drain().await?;
         self.integrity.before_command(&input).await?;
         let changed_folder = matches!(&input, Input::Configure(s)

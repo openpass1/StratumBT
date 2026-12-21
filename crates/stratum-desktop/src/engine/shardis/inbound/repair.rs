@@ -17,6 +17,7 @@ enum End {
     Exit,
     Failure,
     CheckError,
+    CheckExit,
 }
 
 fn open(home: &Path) -> Result<Engine> {
@@ -63,7 +64,9 @@ async fn interrupt(engine: &mut Engine, job: &Job, key: &str, end: End) -> Resul
     assert_eq!(entry.repair_downloaded(), Some(0));
     assert_eq!(state.snapshot()?.file_progress, [0, PARTIAL, 0, 0]);
     match end {
-        End::Stop | End::CheckError => engine.apply(Input::Stop(key.to_owned())).await?,
+        End::Stop | End::CheckError | End::CheckExit => {
+            engine.apply(Input::Stop(key.to_owned())).await?
+        }
         End::Exit => {}
         End::Failure => {
             peer.write_all(&[0, 0, 0, 5, 4, 0, 0, 0, 2]).await?;
@@ -82,14 +85,21 @@ async fn interrupt(engine: &mut Engine, job: &Job, key: &str, end: End) -> Resul
     Ok(())
 }
 
-fn check_failed_audit(engine: &Engine) {
+fn check_pending_repair(engine: &Engine) {
     let entry = &engine.queue.entries()[0];
-    assert!(matches!(entry.status(), Status::Failed(_)));
     assert!(!entry.complete());
     assert_eq!(entry.torrent().files, [1, 2]);
     assert_eq!(entry.repair_file(), Some(1));
     assert_eq!(entry.downloaded(), OTHER as u64);
     assert_eq!(entry.repair_downloaded(), Some(TARGET as u64));
+}
+
+fn check_failed_audit(engine: &Engine) {
+    check_pending_repair(engine);
+    assert!(matches!(
+        engine.queue.entries()[0].status(),
+        Status::Failed(_)
+    ));
 }
 
 async fn prepare(engine: &mut Engine, home: &Path) -> Result<Job> {
@@ -136,7 +146,7 @@ async fn repair(home: &Path, end: End) -> Result<()> {
     assert_eq!(entry.downloaded(), OTHER as u64);
     assert!(!entry.complete());
     match end {
-        End::Stop => assert_eq!(entry.status(), Status::Stopped),
+        End::Stop | End::CheckExit => assert_eq!(entry.status(), Status::Stopped),
         End::Exit => assert_eq!(entry.status(), Status::Queued),
         End::CheckError => {
             assert_eq!(entry.status(), Status::Stopped);
@@ -177,10 +187,44 @@ async fn repair(home: &Path, end: End) -> Result<()> {
     engine.tick().await?;
     assert!(engine.checking(&key));
     assert!(engine.active.is_empty());
-    let entry = &engine.queue.entries()[0];
-    assert!(!entry.complete());
-    assert_eq!(entry.downloaded(), OTHER as u64);
-    assert_eq!(entry.repair_downloaded(), Some(TARGET as u64));
+    check_pending_repair(&engine);
+    if matches!(end, End::CheckExit) {
+        // Finish the audit but do not let the next tick publish it and start seeding.
+        while !engine.check_ready(&key) {
+            ticks.tick().await;
+        }
+        engine.shutdown().await?;
+        assert!(!engine.checking(&key));
+        assert!(engine.audit(&key).is_none());
+        assert!(engine.active.is_empty());
+        check_pending_repair(&engine);
+        assert_eq!(engine.queue.entries()[0].status(), Status::Stopped);
+        assert_available(&job.path)?;
+        assert_available(&root.join("c.bin"))?;
+        drop(engine);
+        drop(peer);
+        drop(job.listener);
+
+        // Offline, change a different selected file without changing its size.
+        neighbor[0] ^= 1;
+        fs::write(root.join("c.bin"), &neighbor)?;
+        engine = open(home)?;
+        engine.tick().await?;
+        assert!(engine.active.is_empty());
+        assert!(!engine.checking(&key));
+        check_pending_repair(&engine);
+        assert_eq!(engine.queue.entries()[0].status(), Status::Stopped);
+        assert!(engine.peers.is_empty());
+        engine.apply(Input::Resume(key.clone())).await?;
+        while !engine.checking(&key) {
+            ticks.tick().await;
+            engine.tick().await?;
+            let entry = &engine.queue.entries()[0];
+            assert!(!entry.complete());
+            assert!(!matches!(entry.status(), Status::Failed(_)));
+        }
+        check_pending_repair(&engine);
+    }
     while engine.checking(&key) {
         ticks.tick().await;
         engine.tick().await?;
@@ -208,9 +252,10 @@ async fn repair(home: &Path, end: End) -> Result<()> {
     assert_eq!(entry.torrent().files, [1, 2]);
     assert_eq!(entry.repair_file(), None);
     assert_eq!(entry.repair_downloaded(), None);
-    if matches!(end, End::Failure) {
+    if matches!(end, End::Failure | End::CheckExit) {
         assert!(!entry.complete());
         assert!(matches!(entry.status(), Status::Failed(_)));
+        assert!(engine.active.is_empty());
         assert!(engine.audit(&key).unwrap().mismatched.contains(&2));
         assert_eq!(entry.downloaded(), (TARGET + OTHER - BLOCK) as u64);
     } else {
@@ -234,7 +279,13 @@ async fn repair(home: &Path, end: End) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_repair_preserves_both_counters_and_rechecks_the_original_selection() -> Result<()> {
-    for end in [End::Stop, End::Exit, End::Failure, End::CheckError] {
+    for end in [
+        End::Stop,
+        End::Exit,
+        End::Failure,
+        End::CheckError,
+        End::CheckExit,
+    ] {
         let home = tempfile::tempdir()?;
         timeout(Duration::from_secs(15), repair(home.path(), end))
             .await

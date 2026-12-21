@@ -468,16 +468,26 @@ pub(crate) fn reserve_repair(t: &Torrent, meta: &Meta, file: Option<u32>) -> Res
     Ok(guard)
 }
 
-pub(crate) fn missing(t: &Torrent, meta: &Meta) -> BTreeSet<u32> {
-    let Ok(root) = output(t) else {
-        return BTreeSet::new();
-    };
-    meta.files
-        .iter()
-        .filter(|f| selected(&t.files, f.id))
-        .filter(|f| matches!(root.join(&f.name).try_exists(), Ok(false)))
-        .map(|f| f.id)
-        .collect()
+pub(crate) fn missing(
+    t: &Torrent,
+    meta: &Meta,
+    cancelled: impl Fn() -> bool,
+) -> Option<BTreeSet<u32>> {
+    let mut missing = BTreeSet::new();
+    if cancelled() {
+        return None;
+    }
+    if let Ok(root) = output(t) {
+        for f in &meta.files {
+            if cancelled() {
+                return None;
+            }
+            if selected(&t.files, f.id) && matches!(root.join(&f.name).try_exists(), Ok(false)) {
+                missing.insert(f.id);
+            }
+        }
+    }
+    Some(missing)
 }
 
 /// A checked set of paths shared by both adapters. The download folder never
