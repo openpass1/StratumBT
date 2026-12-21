@@ -1,5 +1,8 @@
 //! One download_storage call per scenario. The first peer accepts a real
 //! handshake and closes before replying. All endpoints are on this machine.
+#[path = "reconnect_stop/refill.rs"]
+mod refill;
+
 use std::{
     cell::{Cell, RefCell},
     io::{self, ErrorKind, Read, Write},
