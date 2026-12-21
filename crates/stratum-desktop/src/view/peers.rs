@@ -58,6 +58,18 @@ fn sources(s: Sources) -> String {
     text
 }
 
+fn integrity(s: Sources) -> SharedString {
+    if s.hash_failures == 0 {
+        return SharedString::default();
+    }
+    let recovery = if s.unrecovered_pieces > 0 {
+        format!("Ждут докачки  {}", s.unrecovered_pieces)
+    } else {
+        "Части восстановлены".to_owned()
+    };
+    format!("Ошибок хеша  {}   ·   {recovery}", s.hash_failures).into()
+}
+
 pub(super) fn status(status: Status<'_>, stats: Option<&Snapshot>, now: u64) -> String {
     match status {
         Status::RetryAt(at) => {
@@ -151,10 +163,14 @@ pub(super) fn describe(
     } else {
         status(state, stats, now).into()
     };
+    row.peer_integrity = SharedString::default();
     row.peer_sources = match live {
         None => SharedString::default(),
         Some(s) => match (engine, s.sources) {
-            (EngineKind::Shardis, Some(d)) => sources(d).into(),
+            (EngineKind::Shardis, Some(d)) => {
+                row.peer_integrity = integrity(d);
+                sources(d).into()
+            }
             (EngineKind::Libtorrent, _) => "libtorrent · адреса в текущем списке пиров".into(),
             (EngineKind::Rqbit, _) => "librqbit · адреса в текущем списке пиров".into(),
             _ => SharedString::default(),
@@ -228,6 +244,7 @@ mod tests {
         assert_eq!(row.live_seeds, "—");
         assert_eq!(row.known, "—");
         assert!(row.peer_sources.is_empty());
+        assert!(row.peer_integrity.is_empty());
     }
 
     #[test]
@@ -279,6 +296,66 @@ mod tests {
             assert!(!row.peer_sources.contains("PEX"));
             assert_eq!(row.known, "35");
         }
+    }
+
+    #[test]
+    fn bad_checks_are_distinct_from_peers_and_scoped_to_a_live_shardis_run() {
+        let mut row = Row::default();
+        let mut s = transfer();
+        let info = s.sources.as_mut().unwrap();
+        info.hash_failures = 4;
+        info.unrecovered_pieces = 2;
+        describe(
+            &mut row,
+            Status::Downloading,
+            Some(&s),
+            s.totals,
+            EngineKind::Shardis,
+            0,
+        );
+        assert!(row.peer_integrity.starts_with("Ошибок хеша  4"));
+        assert!(row.peer_integrity.contains("Ждут докачки  2"));
+        assert!(!row.peer_sources.contains("Исключено"));
+
+        let info = s.sources.as_mut().unwrap();
+        info.unrecovered_pieces = 0;
+        info.quarantined = 1;
+        describe(
+            &mut row,
+            Status::Seeding,
+            Some(&s),
+            s.totals,
+            EngineKind::Shardis,
+            0,
+        );
+        assert!(row.peer_integrity.contains("Части восстановлены"));
+        assert!(row.peer_sources.contains("Исключено  1"));
+        for status in [
+            Status::RetryAt(120),
+            Status::Stopping,
+            Status::Stopped,
+            Status::Failed("private-marker"),
+        ] {
+            describe(&mut row, status, Some(&s), s.totals, EngineKind::Shardis, 0);
+            assert!(row.peer_sources.is_empty());
+            assert!(row.peer_integrity.is_empty());
+            assert!(!row.peer_status.contains("private-marker"));
+        }
+        for engine in [EngineKind::Libtorrent, EngineKind::Rqbit] {
+            describe(&mut row, Status::Downloading, Some(&s), s.totals, engine, 0);
+            assert!(row.peer_integrity.is_empty());
+        }
+        row.auditing = true;
+        describe(
+            &mut row,
+            Status::Downloading,
+            Some(&s),
+            s.totals,
+            EngineKind::Shardis,
+            0,
+        );
+        assert!(row.peer_sources.is_empty());
+        assert!(row.peer_integrity.is_empty());
     }
 
     #[test]

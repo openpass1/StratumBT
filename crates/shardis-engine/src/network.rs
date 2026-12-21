@@ -265,6 +265,10 @@ pub trait Monitor: Send + Sync {
     fn allows_candidate(&self, _addr: SocketAddr) -> bool {
         true
     }
+    /// A complete piece assembled from network data failed verification.
+    /// Report every failed check, even when no single peer can be blamed.
+    /// Initial disk scans and I/O errors do not produce this event.
+    fn hash_failed(&self, _index: u32) {}
     fn corrupt(&self, _source: SocketAddr) {}
 }
 #[derive(Clone, Copy, Debug)]

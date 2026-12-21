@@ -5,7 +5,7 @@ export struct Row {
     number: int, auditing: bool, key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
     state: int, status: string, down: string, up: string, eta: string, path: string, note: string,
     seeds: string, peers: string, magnet: string, file-count: int, resume: bool, stop: bool, raise: bool, lower: bool,
-    peer-status: string, peer-sources: string, known: string,
+    peer-status: string, peer-sources: string, peer-integrity: string, known: string,
     live-seeds: string, live-peers: string, estimate-seeds: string, estimate-peers: string,
 }
 export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, path: string }
@@ -373,7 +373,11 @@ component PeerSummary inherits VerticalLayout {
         height: 19px; padding-left: 5px; padding-right: 8px; spacing: 7px;
         Glyph { source: @image-url("icons/net.svg"); width: 15px; height: 15px; cross-axis-self-alignment: center; colorize: Colors.ink; }
         Hint { text: root.item.peer-status; color: Colors.text; font-weight: 500; min-width: 0px; horizontal-stretch: 1; }
-        Hint { text: "Счётчики не суммируются"; font-size: 11px; }
+        Hint {
+            text: root.item.peer-integrity == "" ? "Счётчики не суммируются" : root.item.peer-integrity;
+            color: root.item.peer-integrity == "" ? Colors.muted : Colors.ink;
+            font-size: 11px;
+        }
     }
     if root.item.peer-sources != "": HorizontalLayout {
         height: 16px; padding-left: 27px; padding-right: 8px;
