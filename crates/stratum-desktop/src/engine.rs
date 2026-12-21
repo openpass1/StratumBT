@@ -1,4 +1,5 @@
 mod backend;
+mod checkpoint;
 use backend::{Backend, Running};
 pub use backend::{Peer, Phase, Snapshot, Sources};
 mod integrity;
@@ -411,6 +412,12 @@ impl Engine {
         let Some(active) = self.active.get(&run) else {
             return Ok(FinalState::default());
         };
+        // The integrated backends remove the torrent on stop. Their last
+        // available verified counters must be sampled before that boundary.
+        let verified = match &active.handle {
+            Running::Shardis(_) => None,
+            handle => self.integrated_checkpoint(run, handle),
+        };
         active.handle.stop().await?;
         active.handles.close();
         let last = match &active.handle {
@@ -418,7 +425,10 @@ impl Engine {
                 verified: task.last_verified(),
                 failure: task.failure(),
             },
-            _ => FinalState::default(),
+            _ => FinalState {
+                verified,
+                failure: None,
+            },
         };
         self.active.remove(&run);
         Ok(last)
@@ -547,42 +557,39 @@ impl Engine {
                 continue;
             };
             let stats = active.handle.snapshot().and_then(|s| {
-                if s.phase != Phase::Checking {
-                    active
-                        .handles
-                        .finish_verified(s.finished, &s.file_progress)?;
+                if s.phase == Phase::Checking {
+                    return Ok((s, 0)); // No byte report during the scan.
                 }
-                Ok(s)
+                let downloaded = if matches!(active.handle, Running::Shardis(_)) {
+                    // The Shardis disk worker counts only selected spans.
+                    s.progress_bytes
+                } else {
+                    let meta = self
+                        .meta
+                        .get(&entry.torrent().key)
+                        .context("Нет списка файлов")?;
+                    checkpoint::selected_bytes(meta, entry, &s)
+                        .context("Движок вернул неполные сведения о файлах")?
+                };
+                active
+                    .handles
+                    .finish_verified(s.finished, &s.file_progress)?;
+                Ok((s, downloaded))
             });
-            let stats = match stats {
-                Ok(stats) => active.latest.insert(stats),
+            let (stats, downloaded) = match stats {
+                Ok((stats, downloaded)) => (active.latest.insert(stats), downloaded),
                 Err(err) => {
                     self.end_run(run, Some(format!("{err:#}"))).await?;
                     self.drain().await?;
                     continue;
                 }
             };
-            // Piece totals can include bytes from adjacent, skipped files.
-            let repair = entry.repair_file();
-            if repair.is_some() && stats.finished && stats.phase != Phase::Checking {
+            if entry.repair_file().is_some() && stats.finished && stats.phase != Phase::Checking {
                 let key = entry.torrent().key.clone();
                 self.begin_check(key, self.queue.settings().seed_after_completion)
                     .await?;
                 continue;
             }
-            let ids = repair.as_slice();
-            let ids = if ids.is_empty() {
-                &entry.torrent().files[..]
-            } else {
-                ids
-            };
-            let downloaded = if ids.is_empty() || stats.file_progress.is_empty() {
-                stats.progress_bytes
-            } else {
-                ids.iter()
-                    .filter_map(|&id| stats.file_progress.get(id as usize))
-                    .sum()
-            };
             let report = match stats.phase {
                 _ if entry.status() == Status::Stopping => Report::Stopped,
                 Phase::Checking => Report::Checking,

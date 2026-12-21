@@ -1,5 +1,7 @@
 //! Change the selected backend during a partial, scoped download. Each
 //! receiver must verify scratch storage before making its own requests.
+mod checkpoint;
+
 use super::*;
 use crate::engine::{Phase, tests::local};
 use std::io::ErrorKind;
