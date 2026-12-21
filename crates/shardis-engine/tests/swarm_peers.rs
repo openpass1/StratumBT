@@ -1,5 +1,8 @@
 //! Scripted BEP 3 peers on loopback. Gate on wire traffic, never on a guess
 //! about which connection will finish its handshake first.
+#[path = "swarm_peers/isolation.rs"]
+mod isolation;
+
 use std::{
     fs,
     io::{self, ErrorKind, Read, Write},

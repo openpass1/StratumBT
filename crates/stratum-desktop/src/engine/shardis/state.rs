@@ -612,6 +612,7 @@ impl Monitor for State {
         let mut pool = self.pool.lock().unwrap();
         let bad = &mut pool.quarantine;
         if bad.len() >= 256
+            && !bad.contains_key(&source)
             && let Some(old) = bad.iter().min_by_key(|(_, time)| **time).map(|(&a, _)| a)
         {
             bad.remove(&old);
@@ -734,6 +735,29 @@ fn candidate_rotation_preserves_the_next_address_after_eviction() {
     assert_eq!(round[0], list[8]);
     assert_eq!(round, [&list[8..], &list[1..8]].concat());
     assert_eq!(state.snapshot().unwrap().discovered, 256);
+}
+
+#[test]
+fn refreshing_full_quarantine_does_not_release_an_unrelated_source() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    for port in 1..=256 {
+        state.corrupt(addr(port));
+    }
+    // Give the oldest entry a distinct expiry even on a coarse clock.
+    state
+        .pool
+        .lock()
+        .unwrap()
+        .quarantine
+        .insert(addr(1), Instant::now() + Duration::from_secs(60));
+    state.corrupt(addr(256));
+    assert!(!state.allows_candidate(addr(1)));
+    assert_eq!(state.pool.lock().unwrap().quarantine.len(), 256);
+    state.corrupt(addr(257));
+    assert!(state.allows_candidate(addr(1)));
+    assert!((2..=257).all(|port| !state.allows_candidate(addr(port))));
+    assert_eq!(state.pool.lock().unwrap().quarantine.len(), 256);
 }
 
 #[test]

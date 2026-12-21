@@ -58,6 +58,14 @@ struct Peer {
     connected: bool,
 }
 
+// Keep the replacement for as long as it can serve this piece. On a
+// CHOKE or disconnect resume after it, even if an earlier peer returned.
+#[derive(Default)]
+struct Isolation {
+    selected: Option<usize>,
+    next: usize,
+}
+
 pub(super) struct Session<'a> {
     picker: Picker,
     peers: Vec<Peer>,
@@ -70,7 +78,7 @@ pub(super) struct Session<'a> {
     // Stored blocks survive a group change, but peer ids do not. Never
     // attribute a mixed-generation checksum failure to one new source.
     prior_sources: Vec<bool>,
-    isolated: BTreeMap<u32, Option<usize>>,
+    isolated: BTreeMap<u32, Isolation>,
     cursor: usize,
     last_error: Option<io::Error>,
     deferred: Option<Deferred>,
@@ -316,7 +324,7 @@ impl<'a> Session<'a> {
                 *old |= std::mem::take(mask) != 0;
             }
             for source in self.isolated.values_mut() {
-                *source = None;
+                *source = Isolation::default();
             }
         }
         result
@@ -543,14 +551,22 @@ impl<'a> Session<'a> {
         }
         for (&index, source) in &mut self.isolated {
             let eligible = |p: &Peer| !p.closed && p.unchoked && p.have[index as usize];
-            if !source.is_some_and(|id| eligible(&self.peers[id])) {
-                *source = self.peers.iter().position(eligible);
+            if source.selected.is_some_and(|id| eligible(&self.peers[id])) {
+                continue;
+            }
+            let count = self.peers.len();
+            source.selected = (source.next..count)
+                .chain(0..source.next.min(count))
+                .find(|&id| eligible(&self.peers[id]));
+            if let Some(id) = source.selected {
+                // Do not wrap until the next search. New peers may join.
+                source.next = id + 1;
             }
         }
         for (id, peer) in self.peers.iter().enumerate().filter(|(_, p)| !p.closed) {
             let mut have = peer.have.clone();
-            for (&index, &source) in &self.isolated {
-                have[index as usize] = source == Some(id);
+            for (&index, source) in &self.isolated {
+                have[index as usize] = source.selected == Some(id);
             }
             self.picker.update(id, &have);
         }
@@ -633,7 +649,7 @@ impl<'a> Session<'a> {
                     } else {
                         // Keep a replacement selected after a mid-piece CHOKE.
                         // Resetting to the lowest ID can cycle forever.
-                        self.isolated.entry(index).or_insert(None);
+                        self.isolated.entry(index).or_default();
                         self.refresh_isolated();
                     }
                 } else {
