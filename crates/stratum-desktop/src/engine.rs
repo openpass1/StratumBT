@@ -626,7 +626,7 @@ mod tests {
     use librqbit::{CreateTorrentOptions, ListenerOptions, SessionOptions};
     use std::{fs, time::Duration};
 
-    async fn local(path: &Path) -> Result<Arc<Session>> {
+    pub(super) async fn local(path: &Path) -> Result<Arc<Session>> {
         Session::new_with_opts(
             path.into(),
             SessionOptions {

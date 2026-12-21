@@ -1,5 +1,7 @@
 //! A one-file repair may share a piece with an unselected file. Never
 //! substitute the wire count or the repair count for the original selection.
+mod handoff;
+
 use super::*;
 use crate::engine::{Running, tests::assert_available};
 use std::sync::atomic::Ordering;
@@ -90,9 +92,9 @@ fn check_failed_audit(engine: &Engine) {
     assert_eq!(entry.repair_downloaded(), Some(TARGET as u64));
 }
 
-async fn repair(home: &Path, end: End) -> Result<()> {
-    let mut engine = open(home)?;
+async fn prepare(engine: &mut Engine, home: &Path) -> Result<Job> {
     let mut settings = engine.queue.settings().clone();
+    settings.engine = engine.running_engine();
     settings.auto_start = false;
     settings.seed_after_completion = true;
     engine.apply(Input::Configure(settings)).await?;
@@ -102,11 +104,10 @@ async fn repair(home: &Path, end: End) -> Result<()> {
         SIZE - 6 * BLOCK
     );
     let root = home.join("scope");
-    let job = add_files(&mut engine, home, 0, info, vec![1, 2], root.join("b.bin")).await?;
+    let job = add_files(engine, home, 0, info, vec![1, 2], root.join("b.bin")).await?;
     let key = engine.queue.entries()[0].torrent().key.clone();
-    let mut neighbor = job.data[4 * BLOCK..6 * BLOCK].to_vec();
     fs::write(root.join("a.bin"), b"leave alone")?;
-    fs::write(root.join("c.bin"), &neighbor)?;
+    fs::write(root.join("c.bin"), &job.data[4 * BLOCK..6 * BLOCK])?;
     engine.verify(key.clone()).await?;
     let mut ticks = interval(Duration::from_millis(10));
     while engine.checking(&key) {
@@ -114,6 +115,16 @@ async fn repair(home: &Path, end: End) -> Result<()> {
         engine.tick().await?;
     }
     assert_eq!(engine.queue.entries()[0].downloaded(), OTHER as u64);
+    Ok(job)
+}
+
+async fn repair(home: &Path, end: End) -> Result<()> {
+    let mut engine = open(home)?;
+    let job = prepare(&mut engine, home).await?;
+    let mut ticks = interval(Duration::from_millis(10));
+    let root = home.join("scope");
+    let key = engine.queue.entries()[0].torrent().key.clone();
+    let mut neighbor = job.data[4 * BLOCK..6 * BLOCK].to_vec();
     interrupt(&mut engine, &job, &key, end).await?;
     drop(engine);
 
