@@ -204,6 +204,8 @@ struct Pool {
     // Keep arrival order for eviction, independent of the next poll.
     addresses: Vec<SocketAddr>,
     cursor: usize,
+    // First new entry not yet offered since retry_delay began.
+    fresh_from: usize,
     quarantine: HashMap<SocketAddr, Instant>,
     sources: Sources,
     retry_at: Option<Instant>,
@@ -218,7 +220,7 @@ impl Pool {
             if let Some(previous) = self
                 .addresses
                 .iter_mut()
-                .find(|old| **old == addr || (scope == Scope::Public && old.ip() == addr.ip()))
+                .find(|old| scope.same_peer(**old, addr))
             {
                 // A tracker or DHT can report a restarted peer's new port.
                 // A late handshake from an earlier group must not undo it.
@@ -230,6 +232,7 @@ impl Pool {
             if self.addresses.len() == 256 {
                 self.addresses.remove(0);
                 self.cursor = self.cursor.saturating_sub(1);
+                self.fresh_from = self.fresh_from.saturating_sub(1);
             }
             self.addresses.push(addr);
         }
@@ -561,15 +564,28 @@ impl Monitor for State {
             let addr = pool.addresses[pool.cursor];
             pool.cursor += 1;
             if pool.quarantine.contains_key(&addr)
-                || attempted.iter().any(|old| {
-                    *old == addr || (self.scope == Scope::Public && old.ip() == addr.ip())
-                })
+                || attempted.iter().any(|old| self.scope.same_peer(*old, addr))
             {
                 continue;
             }
             result.push(addr);
             if result.len() == limit.min(8) {
                 break;
+            }
+        }
+        result
+    }
+    fn fresh_candidates(&self) -> Vec<SocketAddr> {
+        let mut pool = self.pool.lock().unwrap();
+        let mut result = Vec::new();
+        if pool.retry_at.is_some() {
+            let now = Instant::now();
+            while pool.fresh_from < pool.addresses.len() && result.len() < 8 {
+                let addr = pool.addresses[pool.fresh_from];
+                pool.fresh_from += 1;
+                if pool.quarantine.get(&addr).is_none_or(|until| *until <= now) {
+                    result.push(addr);
+                }
             }
         }
         result
@@ -594,7 +610,9 @@ impl Monitor for State {
     }
     fn retry_delay(&self, failures: u32) -> Option<Duration> {
         let delay = Duration::from_secs((1u64 << failures.saturating_sub(1).min(6)).min(60));
-        self.pool.lock().unwrap().retry_at = Some(Instant::now() + delay);
+        let mut pool = self.pool.lock().unwrap();
+        pool.fresh_from = pool.addresses.len();
+        pool.retry_at = Some(Instant::now() + delay);
         Some(delay)
     }
     fn peer_connected(&self, address: SocketAddr) {
@@ -859,6 +877,44 @@ fn peer_rows_stay_consistent_with_the_tick_that_counted_them() {
 }
 
 #[test]
+fn fresh_peers_only_include_new_allowed_offers_during_the_wait() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let addr = |p| SocketAddr::from(([127, 0, 0, 1], p));
+    state.extend(&[addr(1), addr(2)]);
+    state.group_started();
+    assert!(state.fresh_candidates().is_empty());
+    state.retry_delay(6);
+    state.discovery(Discovery::Tracker, Some(&[addr(1), addr(2), addr(0)]));
+    assert!(state.fresh_candidates().is_empty());
+    state.corrupt(addr(3));
+    state.discovery(Discovery::Dht, Some(&[addr(3), addr(4), addr(4)]));
+    assert_eq!(state.fresh_candidates(), [addr(4)]);
+    assert!(state.fresh_candidates().is_empty());
+    state.discovery(Discovery::Tracker, Some(&[addr(5)]));
+    state.group_started();
+    assert!(state.fresh_candidates().is_empty());
+    state.retry_delay(7);
+    assert!(state.fresh_candidates().is_empty());
+    assert_eq!(state.candidates(), [addr(1), addr(2), addr(4), addr(5)]);
+}
+
+#[test]
+fn fresh_peers_handle_evictions_and_bound_the_batch() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let peers = (1..=266)
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .collect::<Vec<_>>();
+    state.extend(&peers[..256]);
+    state.group_started();
+    state.retry_delay(6);
+    state.discovery(Discovery::Tracker, Some(&peers[256..]));
+    assert_eq!(state.fresh_candidates(), peers[256..264]);
+    assert_eq!(state.fresh_candidates(), peers[264..]);
+    assert!(state.fresh_candidates().is_empty());
+    assert_eq!(state.snapshot().unwrap().discovered, 256);
+}
+
+#[test]
 fn retry_counter_rounds_up_then_waits_at_zero_until_the_next_group() {
     let state = State::new(Scope::Loopback, Arc::default(), 64);
     state.group_started();
@@ -919,7 +975,10 @@ fn refreshed_ports_and_connected_pex_peers_survive_group_rotation() {
     let pex = SocketAddr::from(([8, 8, 8, 8], 9090));
     state.extend(&[first]);
     state.peer_connected(pex);
+    state.retry_delay(5);
     state.extend(&[changed]);
+    assert!(state.fresh_candidates().is_empty());
+    state.group_started();
     state.peer_connected(first);
     state.peer_connected(SocketAddr::from(([127, 0, 0, 1], 22)));
     state.peers(&[]);

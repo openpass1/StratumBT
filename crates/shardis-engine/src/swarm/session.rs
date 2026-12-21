@@ -34,6 +34,21 @@ enum Outcome {
     Exhausted(io::Error),
 }
 
+// A newly discovered peer may start one early group per wait. Keep
+// the previous group off limits for its original delay, including PEX,
+// ordinary discovery and any subsequent fast handshake failures.
+struct Deferred {
+    started: Instant,
+    delay: Duration,
+    addresses: Vec<SocketAddr>,
+}
+
+impl Deferred {
+    fn active(&self) -> bool {
+        self.started.elapsed() < self.delay
+    }
+}
+
 struct Peer {
     commands: mpsc::Sender<Command>,
     task: JoinHandle<()>,
@@ -58,6 +73,7 @@ pub(super) struct Session<'a> {
     isolated: BTreeMap<u32, Option<usize>>,
     cursor: usize,
     last_error: Option<io::Error>,
+    deferred: Option<Deferred>,
     network: Network,
     changed: bool,
     attempts_changed: bool,
@@ -77,6 +93,7 @@ impl<'a> Session<'a> {
             isolated: BTreeMap::new(),
             cursor: 0,
             last_error: None,
+            deferred: None,
             network: Network::default(),
             changed: false,
             attempts_changed: false,
@@ -113,7 +130,12 @@ impl<'a> Session<'a> {
         sender: &mpsc::Sender<(usize, Event)>,
     ) -> usize {
         let start = self.stats.addresses.len();
-        super::extend_candidates(&self.network, &mut self.stats.addresses, list, 8);
+        let deferred = self
+            .deferred
+            .as_ref()
+            .filter(|d| d.active())
+            .map_or(&[][..], |d| d.addresses.as_slice());
+        super::extend_candidates(&self.network, &mut self.stats.addresses, list, 8, deferred);
         self.stats.by_peer.resize(self.stats.addresses.len(), 0);
         for id in start..self.stats.addresses.len() {
             self.attach(self.stats.addresses[id], meta, sender);
@@ -205,17 +227,41 @@ impl<'a> Session<'a> {
             let started = Instant::now();
             addresses = loop {
                 clock.check()?;
-                if started.elapsed() >= delay {
-                    let mut unique = Vec::<SocketAddr>::new();
+                if self.deferred.as_ref().is_some_and(|d| !d.active()) {
+                    self.deferred = None;
+                }
+                let early = started.elapsed() < delay;
+                let mut unique = Vec::new();
+                if !early {
+                    let deferred = self
+                        .deferred
+                        .as_ref()
+                        .map_or(&[][..], |d| d.addresses.as_slice());
                     super::extend_candidates(
                         &self.network,
                         &mut unique,
                         monitor.candidates(),
                         super::MAX_PEERS,
+                        deferred,
+                    );
+                } else if self.deferred.is_none() {
+                    super::extend_candidates(
+                        &self.network,
+                        &mut unique,
+                        monitor.fresh_candidates(),
+                        8,
+                        &self.stats.addresses,
                     );
                     if !unique.is_empty() {
-                        break unique;
+                        self.deferred = Some(Deferred {
+                            started,
+                            delay,
+                            addresses: self.stats.addresses.clone(),
+                        });
                     }
+                }
+                if !unique.is_empty() {
+                    break unique;
                 }
                 time::sleep(Duration::from_millis(25)).await;
             };
@@ -343,7 +389,14 @@ impl<'a> Session<'a> {
                     self.publish(false);
                 }
                 let slots = (super::MAX_PEERS - self.peers.len()).min(8);
-                let candidates = monitor.additional_candidates(&self.stats.addresses, slots);
+                let candidates = match &self.deferred {
+                    Some(d) if d.active() => {
+                        let mut exclude = self.stats.addresses.clone();
+                        exclude.extend_from_slice(&d.addresses);
+                        monitor.additional_candidates(&exclude, slots)
+                    }
+                    _ => monitor.additional_candidates(&self.stats.addresses, slots),
+                };
                 clock.check()?;
                 active |= self.discover(candidates, meta, sender) > 0;
             }
