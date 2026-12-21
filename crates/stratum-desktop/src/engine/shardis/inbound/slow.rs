@@ -1,4 +1,5 @@
 //! A shared download limit must not make a healthy torrent look idle.
+mod choke_low;
 use super::*;
 use crate::engine::{Running, tests::assert_available};
 use shardis_engine::network::Monitor;

@@ -440,6 +440,11 @@ impl Engine {
             handle => self.integrated_checkpoint(run, handle),
         };
         active.handle.stop().await?;
+        if let (Backend::Shardis(session), Running::Shardis(task)) =
+            (&mut self.backend, &active.handle)
+        {
+            session.remember_quarantine(task);
+        }
         // The disk worker may already have finished the last piece before
         // the next tick. Do not checkpoint bytes from a changed release.
         let changed = active
@@ -527,6 +532,9 @@ impl Engine {
             self.integrity.clear(&t.key);
             self.peers.remove(&t.key);
             self.swarms.forget(&t.key);
+            if let Backend::Shardis(session) = &mut self.backend {
+                session.forget(&t.key);
+            }
             files::forget(&self.cache, &t, meta.as_deref());
         }
         self.effects(effects).await?;
@@ -589,6 +597,9 @@ impl Engine {
     }
 
     pub async fn tick(&mut self) -> Result<()> {
+        if let Backend::Shardis(session) = &mut self.backend {
+            session.expire_quarantines(std::time::Instant::now());
+        }
         self.swarms.refresh(|key| self.meta.contains_key(key));
         self.drain().await?;
         self.poll_integrity().await?;

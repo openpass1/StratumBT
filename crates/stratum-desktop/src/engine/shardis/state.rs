@@ -202,6 +202,8 @@ pub(super) enum Discovery {
     Dht,
 }
 
+pub(super) type Quarantine = HashMap<SocketAddr, Instant>;
+
 // Keep address rotation, quarantine and discovery reports under one lock.
 // The pool never takes the snapshot lock and never waits on the network.
 #[derive(Default)]
@@ -211,7 +213,7 @@ struct Pool {
     cursor: usize,
     // First new entry not yet offered since retry_delay began.
     fresh_from: usize,
-    quarantine: HashMap<SocketAddr, Instant>,
+    quarantine: Quarantine,
     sources: Sources,
     retry_at: Option<Instant>,
 }
@@ -446,6 +448,22 @@ impl State {
             last.stats.file_progress.clone_from(&p.file_progress);
             last.have.clone_from(&p.have);
         }
+    }
+    pub(super) fn quarantine(&self) -> Quarantine {
+        let mut pool = self.pool.lock().unwrap();
+        let now = Instant::now();
+        pool.quarantine.retain(|_, until| *until > now);
+        pool.quarantine.clone()
+    }
+    pub(super) fn restore_quarantine(&self, blocked: &Quarantine) {
+        let mut pool = self.pool.lock().unwrap();
+        let now = Instant::now();
+        pool.quarantine.extend(
+            blocked
+                .iter()
+                .filter(|(_, until)| **until > now)
+                .map(|(&a, &until)| (a, until)),
+        );
     }
     pub fn extend(&self, addrs: &[SocketAddr]) {
         self.pool.lock().unwrap().remember(self.scope, addrs, true);
@@ -793,6 +811,26 @@ fn rejected_network_checks_track_distinct_unrecovered_pieces_across_groups() {
         .insert(addr, Instant::now());
     assert_eq!(counters(&state), (3, 0, 0));
     assert_eq!(counters(&new_run()), (0, 0, 0));
+}
+
+#[test]
+fn queue_retry_preserves_deadlines_without_restoring_stale_peers_or_checks() {
+    let active = SocketAddr::from(([127, 0, 0, 1], 1));
+    let stale = SocketAddr::from(([127, 0, 0, 1], 2));
+    let now = Instant::now();
+    let until = now + Duration::from_secs(120);
+    let blocked = Quarantine::from([(active, until), (stale, now)]);
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    state.restore_quarantine(&blocked);
+    assert_eq!(state.quarantine(), Quarantine::from([(active, until)]));
+    assert_eq!(state.snapshot().unwrap().discovered, 0);
+    assert_eq!(
+        state.snapshot().unwrap().sources.unwrap(),
+        Sources::default()
+    );
+    state.extend(&[active, stale]);
+    assert_eq!(state.candidates(), [stale]);
+    assert_eq!(state.snapshot().unwrap().sources.unwrap().quarantined, 1);
 }
 
 #[test]
