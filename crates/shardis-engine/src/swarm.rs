@@ -39,6 +39,7 @@ fn extend_candidates(
     known: &mut Vec<SocketAddr>,
     offers: Vec<SocketAddr>,
     batch: usize,
+    deferred: &[SocketAddr],
 ) {
     let end = (known.len() + batch).min(MAX_PEERS);
     for addr in offers.into_iter().take(256) {
@@ -50,10 +51,10 @@ fn extend_candidates(
                 .monitor
                 .as_ref()
                 .is_none_or(|m| m.allows_candidate(addr))
-            && !known.iter().any(|old| {
-                *old == addr
-                    || (net.scope == crate::network::Scope::Public && old.ip() == addr.ip())
-            })
+            && !known
+                .iter()
+                .chain(deferred)
+                .any(|&old| net.scope.same_peer(old, addr))
         {
             known.push(addr);
         }
@@ -391,6 +392,7 @@ impl<'a> V1<'a> {
                         &mut addresses,
                         monitor.candidates(),
                         MAX_PEERS,
+                        &[],
                     );
                     addresses
                 };
