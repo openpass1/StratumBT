@@ -304,3 +304,34 @@ fn disjoint_large_maps_do_not_need_a_full_scan_per_block() {
     assert!(p.expired(u64::MAX - 1).is_empty());
     assert_eq!(p.expired(u64::MAX), vec![0]);
 }
+
+#[test]
+fn endgame_follows_choke_changes_without_a_new_bitfield() {
+    let mut p = plan(&[1, 1]);
+    connect(&mut p, 0, &[true, false]);
+    connect(&mut p, 1, &[true, false]);
+    p.update(2, &[false, true]); // The only source of piece 1 starts choked.
+    let first = p.next(0, 0, 1_000).unwrap();
+    let now = ENDGAME_DELAY_MS;
+    assert!(p.next(1, now - 1, 1_000).is_none());
+    assert_eq!(p.next(1, now, 1_000), Some(first));
+
+    // Release the backup. At the same instant, fresh work takes precedence.
+    p.choke(1);
+    p.unchoke(1);
+    p.unchoke(2);
+    assert!(p.next(1, now, 1_000).is_none());
+    assert_eq!(p.next(2, now, 1_000).unwrap().index, 1);
+    p.choke(2);
+    assert_eq!(p.next(1, now, 1_000), Some(first));
+}
+
+#[test]
+fn choking_a_source_does_not_change_piece_rarity() {
+    let mut p = plan(&[1, 1]);
+    connect(&mut p, 0, &[true, true]);
+    connect(&mut p, 1, &[true, false]);
+    p.choke(1);
+    // Ignoring the choked source would break the tie in favor of piece 0.
+    assert_eq!(p.next(0, 0, 1_000).unwrap().index, 1);
+}

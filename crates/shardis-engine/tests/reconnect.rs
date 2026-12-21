@@ -1,6 +1,9 @@
 //! A single desktop-style transfer. Peer B is undiscoverable until all
 //! sockets from A's batch are gone and its pending disk work has settled.
 
+#[path = "reconnect/full_stale.rs"]
+mod full_stale;
+
 use std::{
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
