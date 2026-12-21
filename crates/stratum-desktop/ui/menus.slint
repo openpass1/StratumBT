@@ -1,0 +1,80 @@
+import { Label, Hint, Glyph, Panel, Rule, Colors } from "controls.slint";
+import { Row, Line } from "table.slint";
+import { CheckBox } from "std-widgets.slint";
+
+component Item inherits Rectangle {
+    in property <image> glyph;
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+    height: 33px;
+    background: mouse.has-hover ? (danger ? Colors.red.transparentize(0.9) : Colors.selected) : transparent;
+    border-radius: 6px;
+    opacity: enabled ? 1 : 0.4;
+    HorizontalLayout {
+        padding-left: 9px; padding-right: 9px; spacing: 10px;
+        Glyph { cross-axis-self-alignment: center; source: root.glyph; width: 17px; height: 17px; colorize: root.danger ? Colors.red : Colors.muted; }
+        Label { text: root.label; horizontal-stretch: 1; color: root.danger ? Colors.red : Colors.text; }
+        Hint { text: root.hint; font-size: 11px; }
+    }
+    mouse := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component Context inherits Panel {
+    in property <int> kind;
+    in property <Row> item;
+    in property <Line> file;
+    in property <[bool]> columns;
+    callback choose(string);
+    callback column(int);
+    width: kind == 1 ? 318px : kind == 2 ? 262px : 216px;
+    height: kind == 1 ? 440px : kind == 2 ? 231px : 367px;
+    drop-shadow-color: #13254628;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 5px;
+    TouchArea {}
+    VerticalLayout {
+        padding: 8px; spacing: 4px; alignment: start;
+        Hint { height: 24px; text: "  " + (root.kind == 1 ? root.item.name : root.kind == 2 ? root.file.name : "Столбцы таблицы"); font-weight: 600; }
+        Rule {}
+        if root.kind == 1: VerticalLayout {
+            spacing: 2px; alignment: start;
+            Item { label: "Продолжить"; glyph: @image-url("icons/play.svg"); enabled: root.item.resume; clicked => { root.choose("resume"); } }
+            Item { label: "Стоп"; glyph: @image-url("icons/stop.svg"); enabled: root.item.stop; clicked => { root.choose("stop"); } }
+            Item { label: "Выше в очереди"; glyph: @image-url("icons/up.svg"); enabled: root.item.raise; clicked => { root.choose("up"); } }
+            Item { label: "Ниже в очереди"; glyph: @image-url("icons/down.svg"); enabled: root.item.lower; clicked => { root.choose("down"); } }
+            Rule {}
+            Item { label: "Открыть папку"; hint: "Двойной клик"; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("folder"); } }
+            Item { label: "Вкладка «Файлы»"; glyph: @image-url("icons/file.svg"); clicked => { root.choose("files"); } }
+            Item { label: "Проверить файлы"; glyph: @image-url("icons/verify.svg"); enabled: !root.item.auditing; clicked => { root.choose("verify"); } }
+            Item { label: "Восстановить"; glyph: @image-url("icons/download.svg"); enabled: !root.item.auditing; clicked => { root.choose("repair"); } }
+            Item { label: "Копировать magnet-ссылку"; glyph: @image-url("icons/link.svg"); enabled: root.item.magnet != ""; clicked => { root.choose("magnet"); } }
+            Rule {}
+            Item { label: "Удалить из списка…"; glyph: @image-url("icons/close.svg"); hint: "Del"; clicked => { root.choose("remove"); } }
+            Item { label: "Удалить с файлами…"; glyph: @image-url("icons/bin.svg"); danger: true; hint: "Shift+Del"; clicked => { root.choose("purge"); } }
+        }
+        if root.kind == 2: VerticalLayout {
+            spacing: 2px;
+            Item { label: "Показать в Проводнике"; enabled: root.file.selected && !root.file.missing; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("reveal"); } }
+            Item { label: "Кто использует файл?"; glyph: @image-url("icons/warning.svg"); enabled: root.file.selected && !root.file.missing; clicked => { root.choose("locks"); } }
+            Item { label: "Восстановить файл"; glyph: @image-url("icons/download.svg"); enabled: root.file.selected && !root.item.auditing; clicked => { root.choose("repair-file"); } }
+            Item { label: "Копировать путь"; glyph: @image-url("icons/copy.svg"); enabled: root.file.selected; clicked => { root.choose("file-path"); } }
+            Item { label: "Копировать имя"; glyph: @image-url("icons/file.svg"); clicked => { root.choose("file-name"); } }
+        }
+        if root.kind == 3: VerticalLayout {
+            spacing: 2px;
+            for title[i] in ["Размер","Прогресс","Состояние","Приём","Отдача","Осталось","Сиды","Пиры","Скачано"]: Rectangle {
+                height: 28px;
+                CheckBox { x: 8px; text: title; checked: root.columns[i]; toggled => { root.column(i); } }
+            }
+            Rule {}
+            Item { label: "Сбросить"; glyph: @image-url("icons/refresh.svg"); clicked => { root.column(-1); } }
+        }
+    }
+}

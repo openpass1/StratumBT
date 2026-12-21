@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="-2 -6 300 300">
+  <title>Sparsis</title>
+  <defs>
+    <linearGradient id="links" gradientUnits="userSpaceOnUse" x1="30" y1="210" x2="255" y2="65">
+      <stop stop-color="#2857ec"/><stop offset=".52" stop-color="#238af9"/><stop offset="1" stop-color="#27c6d9"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#links)" stroke-linejoin="round" stroke-linecap="round">
+    <path stroke-width="3.1" opacity=".59" d="M53 51 91 67 104 21M91 67 51 104 29 81M51 104 14 144 48 146 77 175 51 104 113 105 91 67 132 77 164 49 148 11 125 45M164 49 205 30M164 49 203 69 242 50 238 86 273 102M203 69 219 113 238 86M219 113 281 144 244 184 267 208M244 184 205 222 243 237M205 222 191 267M170 245 148 276 131 239 90 259M54 238 92 220 57 202 22 186M57 202 54 238M148 118 132 77 113 105 80 129 51 104M14 144 114 145 77 175 117 193 92 220 131 239 162 213 205 222 183 183 144 171 117 193 162 213 183 183 215 160 219 113 148 118 114 145 144 171 180 143 148 118M131 239 117 193 114 145 113 105 148 118 144 171M57 202 77 175 80 129 91 67M77 175 92 220M48 146 51 104M148 118 178 96 132 77M219 113 248 144 244 184 183 183M248 144H281M180 143 183 183"/>
+    <path stroke-width="3.7" opacity=".84" d="M51 104 80 129 114 145 117 193M164 49 178 96 180 143 215 160 205 222M203 69 178 96 219 113 180 143M244 184 215 160"/>
+  </g>
+  <g fill="#2857ec">
+    <circle cx="53" cy="51" r="11"/><circle cx="76" cy="30" r="5"/>
+    <circle cx="51" cy="104" r="14"/><circle cx="16" cy="110" r="5"/><circle cx="14" cy="144" r="11"/>
+    <circle cx="80" cy="129" r="11"/><circle cx="117" cy="193" r="12"/><circle cx="131" cy="239" r="14"/>
+    <circle cx="148" cy="276" r="11"/><circle cx="191" cy="267" r="10"/><circle cx="243" cy="237" r="11"/>
+    <circle cx="219" cy="257" r="5"/>
+  </g>
+  <g fill="#2476f0">
+    <circle cx="91" cy="67" r="14"/><circle cx="104" cy="21" r="10"/><circle cx="148" cy="11" r="11"/>
+    <circle cx="29" cy="81" r="9"/><circle cx="48" cy="146" r="9"/><circle cx="114" cy="145" r="13"/>
+    <circle cx="144" cy="171" r="13"/><circle cx="178" cy="96" r="12"/><circle cx="215" cy="160" r="11"/>
+    <circle cx="205" cy="222" r="14"/><circle cx="114" cy="274" r="5"/>
+  </g>
+  <g fill="#179bee">
+    <circle cx="125" cy="45" r="8"/><circle cx="164" cy="49" r="14"/><circle cx="182" cy="14" r="5"/>
+    <circle cx="148" cy="118" r="13"/><circle cx="22" cy="186" r="10"/><circle cx="170" cy="245" r="8"/>
+    <circle cx="244" cy="184" r="14"/><circle cx="267" cy="208" r="9"/><circle cx="280" cy="178" r="5"/>
+  </g>
+  <g fill="#17b3d5">
+    <circle cx="203" cy="69" r="10"/><circle cx="273" cy="102" r="10"/><circle cx="281" cy="144" r="11"/>
+    <circle cx="248" cy="144" r="9"/><circle cx="180" cy="143" r="13"/><circle cx="162" cy="213" r="11"/>
+    <circle cx="92" cy="220" r="10"/><circle cx="90" cy="259" r="9"/><circle cx="31" cy="216" r="5"/>
+  </g>
+  <g fill="#2ec8d9">
+    <circle cx="205" cy="30" r="10"/><circle cx="242" cy="50" r="11"/><circle cx="265" cy="73" r="5"/>
+    <circle cx="238" cy="86" r="10"/><circle cx="219" cy="113" r="14"/><circle cx="183" cy="183" r="11"/>
+    <circle cx="132" cy="77" r="11"/><circle cx="113" cy="105" r="11"/><circle cx="77" cy="175" r="14"/>
+    <circle cx="57" cy="202" r="10"/><circle cx="54" cy="238" r="11"/>
+  </g>
+</svg>

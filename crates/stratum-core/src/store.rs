@@ -62,8 +62,20 @@ impl Store {
                 if row.get::<_, i64>(0)? != entries.len() as i64 {
                     return Err(Error::Invalid("inconsistent queue positions"));
                 }
-                let job: Job = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let mut job: Job = serde_json::from_str(&row.get::<_, String>(1)?)?;
                 job.torrent.validate()?;
+                // Older profiles kept only the scoped count while repairing.
+                // Do not count those bytes twice or infer a whole-torrent total.
+                if job.repair_file.is_some() {
+                    // A scoped attempt cannot authorize seeding on restart,
+                    // even if an inconsistent profile marked it complete.
+                    job.complete = false;
+                    if job.repair_downloaded.is_none() {
+                        job.repair_downloaded = Some(std::mem::take(&mut job.downloaded));
+                    }
+                } else {
+                    job.repair_downloaded = None;
+                }
                 if !keys.insert(job.torrent.key.clone()) {
                     return Err(Error::Duplicate);
                 }

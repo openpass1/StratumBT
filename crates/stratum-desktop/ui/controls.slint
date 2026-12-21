@@ -1,0 +1,108 @@
+import { Palette } from "std-widgets.slint";
+
+export global Colors {
+    private property <color> base: Palette.background;
+    out property <bool> dark: base.red < 128;
+    in-out property <int> accent;
+    in-out property <bool> motion: true;
+    out property <color> bg: dark ? #131823 : #f3f6fb;
+    out property <color> paper: dark ? #1c2331 : #ffffff;
+    out property <color> line: dark ? #303a4d : #e0e6f0;
+    out property <color> text: dark ? #ecf1fc : #19263e;
+    out property <color> muted: dark ? #a1afc5 : #5c6e8b;
+    out property <color> main: accent == 1 ? #556781 : accent == 2 ? #008768 : accent == 3 ? #6853df : accent == 4 ? #485568 : #2859e8;
+    out property <color> ink: dark ? (accent == 2 ? #53dfb4 : accent == 3 ? #b7a5ff : accent == 0 ? #86aeff : #bdccdf) : main;
+    out property <color> green: dark ? #53daba : #008466;
+    out property <color> red: dark ? #ff8994 : #c94554;
+    out property <color> hover: ink.transparentize(0.94);
+    out property <color> selected: ink.transparentize(dark ? 0.83 : 0.90);
+}
+
+export component Label inherits Text {
+    color: Colors.text;
+    font-size: 13px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Hint inherits Label {
+    color: Colors.muted;
+    font-size: 12px;
+}
+
+export component Glyph inherits Image {
+    width: 18px; height: 18px;
+    colorize: Colors.muted;
+    image-fit: contain;
+}
+
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <image> glyph;
+    in property <bool> primary;
+    in property <bool> selected;
+    in property <bool> danger;
+    in property <bool> destructive;
+    in property <bool> enabled: true;
+    in property <bool> vertical;
+    in property <bool> has-icon: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+    vertical-stretch: 0;
+    preferred-height: vertical ? 56px : 35px;
+    preferred-width: vertical ? 83px : 100px;
+    border-radius: 8px;
+    opacity: enabled ? 1 : 0.38;
+    background: destructive ? (area.has-hover ? #b0273f : #c83950) : primary ? (area.pressed ? Colors.main.darker(13%) : area.has-hover ? Colors.main.brighter(8%) : Colors.main)
+        : area.pressed || selected ? Colors.selected : area.has-hover ? Colors.hover : transparent;
+    animate background { duration: Colors.motion ? 110ms : 0ms; }
+    property <color> tone: primary ? white : selected ? Colors.ink : Colors.text;
+    if root.has-icon: Glyph {
+        width: root.vertical ? 21px : 18px; height: self.width;
+        x: root.vertical || root.label == "" ? (parent.width - self.width)/2 : 11px;
+        y: root.vertical ? 7px : (parent.height - self.height)/2;
+        colorize: root.danger ? Colors.red : root.tone;
+        source: root.glyph;
+    }
+    if root.label != "": Label {
+        x: root.vertical || !root.has-icon ? 2px : 31px;
+        width: parent.width - self.x - (root.vertical || !root.has-icon ? 2px : 9px);
+        y: root.vertical ? 29px : 0;
+        height: parent.height - self.y;
+        horizontal-alignment: center;
+        font-size: root.vertical ? 11.5px : 13px;
+        font-weight: root.primary || root.selected ? 600 : 500;
+        text: root.label;
+        color: root.tone;
+    }
+    area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component Meter inherits Rectangle {
+    in property <float> progress;
+    in property <bool> live;
+    in property <color> tone;
+    height: 8px;
+    border-radius: 4px;
+    background: Colors.line;
+    fill := Rectangle {
+        x: 0; width: root.width * min(1, max(0, root.progress)); height: parent.height;
+        border-radius: 4px; background: root.tone;
+        clip: true;
+        animate width { duration: Colors.motion && root.live ? 350ms : 0s; easing: ease-out; }
+        if root.live && Colors.motion && fill.width > 5px: Rectangle {
+            width: 50px;
+            x: (parent.width + self.width) * (mod(animation-tick(), 1900ms) / 1900ms) - self.width;
+            background: @linear-gradient(90deg, #ffffff00, #ffffff88, #ffffff00);
+        }
+    }
+}
+
+export component VRule inherits Rectangle { width: 1px; background: Colors.line; }
+export component Rule inherits Rectangle { height: 1px; background: Colors.line; }
+export component Panel inherits Rectangle {
+    border-width: 1px; border-color: Colors.line; border-radius: 12px; background: Colors.paper;
+}

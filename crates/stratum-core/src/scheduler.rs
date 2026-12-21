@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::{
     Direction, Effect, Entry, Error, Input, Intent, Job, Report, Run, RunId, Settings, Transfer,
 };
@@ -37,18 +39,28 @@ impl State {
     pub fn progress(&self, id: RunId, downloaded: u64, now: u64) -> Option<(usize, Entry)> {
         let i = self.entries.iter().position(|e| e.run_id() == Some(id))?;
         let current = &self.entries[i];
-        if current.job.complete || downloaded <= current.job.downloaded {
+        if current.job.complete || downloaded <= current.transfer_downloaded() {
             return None;
         }
         let mut next = current.clone();
-        next.job.downloaded = downloaded;
-        next.run.as_mut()?.last_data = now;
+        *next.job.transfer_counter() = downloaded;
+        next.run.as_mut()?.idle_since = Duration::from_secs(now);
         Some((i, next))
     }
 
     pub fn step(&mut self, now: u64, input: Input) -> Result<Vec<Effect>, Error> {
         let check_stalls = matches!(input, Input::Tick);
         match input {
+            Input::AddAt {
+                torrent,
+                parent,
+                subfolder,
+            } => {
+                self.settings.default_directory = Some(parent);
+                self.settings.create_subfolder = Some(subfolder);
+                self.settings.validate()?;
+                return self.step(now, Input::Add(torrent));
+            }
             Input::Add(mut torrent) => {
                 torrent.validate()?;
                 if self.index(&torrent.key).is_ok() {
@@ -65,6 +77,8 @@ impl State {
                     job: Job {
                         torrent: torrent.into(),
                         downloaded: 0,
+                        repair_file: None,
+                        repair_downloaded: None,
                         complete: false,
                         intent: if self.settings.auto_start {
                             Intent::Enabled
@@ -74,6 +88,71 @@ impl State {
                     },
                     run: None,
                 });
+            }
+            Input::Reorder { key, target } => {
+                let from = self.index(&key)?;
+                let to = self.index(&target)?;
+                if self.entries[from].eligible() && self.entries[to].eligible() {
+                    let mut pos = from;
+                    while pos != to {
+                        let next = if pos < to {
+                            (pos + 1..=to).find(|&n| self.entries[n].eligible())
+                        } else {
+                            (to..pos).rev().find(|&n| self.entries[n].eligible())
+                        }
+                        .expect("eligible target");
+                        self.entries.swap(pos, next);
+                        pos = next;
+                    }
+                }
+            }
+            Input::Checked {
+                key,
+                downloaded,
+                problem,
+                seed,
+            } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run.is_some() {
+                    return Err(Error::Busy);
+                }
+                entry.job.repair_file = None;
+                entry.job.repair_downloaded = None;
+                entry.job.downloaded = downloaded;
+                entry.job.complete = problem.is_none();
+                entry.job.intent = match problem {
+                    Some(reason) => Intent::Failed(reason),
+                    None if seed => Intent::Enabled,
+                    None => Intent::Stopped,
+                };
+            }
+            Input::CheckFailed { key, reason } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run.is_some() {
+                    return Err(Error::Busy);
+                }
+                entry.job.complete = false;
+                entry.job.intent = Intent::Failed(reason);
+            }
+            Input::Repair { key, file } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run.is_some() {
+                    return Err(Error::Busy);
+                }
+                let selected = &entry.torrent().files;
+                if !selected.is_empty() && file.is_some_and(|id| !selected.contains(&id)) {
+                    return Err(Error::Invalid("repair file is outside the selection"));
+                }
+                entry.job.repair_file = file;
+                entry.job.repair_downloaded = file.map(|_| 0);
+                entry.job.complete = false;
+                if file.is_none() {
+                    entry.job.downloaded = 0;
+                }
+                entry.job.intent = Intent::Enabled;
             }
             Input::Stop(key) => {
                 let i = self.index(&key)?;
@@ -117,13 +196,45 @@ impl State {
                     return Ok(vec![]); // Old run or duplicate acknowledgement.
                 };
                 let run = entry.run.as_mut().expect("matched an existing run");
+                // A final checkpoint is valid only for a real termination.
+                // A seed's counter was committed by the completion report.
+                let report = if let Report::Interrupted {
+                    downloaded,
+                    failure,
+                } = report
+                {
+                    if !run.stopping && failure.is_none() {
+                        return Ok(vec![]);
+                    }
+                    if run.transfer == Transfer::Download && !entry.job.complete {
+                        *entry.job.transfer_counter() = downloaded;
+                    }
+                    failure.map_or(Report::Stopped, Report::Failed)
+                } else {
+                    report
+                };
                 match report {
+                    Report::Checking if !run.stopping => run.idle_since = Duration::from_secs(now),
+                    Report::VerifiedIncomplete { downloaded } if !run.stopping => {
+                        entry.job.complete = false;
+                        *entry.job.transfer_counter() = downloaded;
+                        run.idle_since = Duration::from_secs(now);
+                        // A former seed needs a download slot before it can
+                        // connect to peers again. Reconcile will restart it.
+                    }
                     Report::Stopped if run.stopping => entry.run = None,
                     Report::Failed(reason) => {
                         if !run.stopping {
                             entry.job.intent = Intent::Failed(reason);
                         }
                         entry.run = None;
+                    }
+                    Report::Completed { downloaded } if entry.job.repair_file.is_some() => {
+                        // Only a check of the original selection can complete the job.
+                        entry.job.repair_downloaded = Some(downloaded);
+                        if !run.stopping {
+                            entry.job.intent = Intent::Stopped;
+                        }
                     }
                     Report::Completed { downloaded } if !entry.job.complete => {
                         entry.job.complete = true;
@@ -181,12 +292,13 @@ impl State {
         {
             return;
         }
-        let idle = u64::from(self.settings.idle_secs.get());
+        let idle = Duration::from_secs(self.settings.idle_secs.get().into());
+        let current = Duration::from_secs(now);
         let retry = now.saturating_add(u64::from(self.settings.retry_secs.get()));
         // Rotate at most one stalled run per actual waiting replacement.
         for entry in self.entries.iter_mut().filter(|e| e.eligible()).take(limit) {
             if let Some(run) = entry.run
-                && now.saturating_sub(run.last_data) >= idle
+                && current.saturating_sub(run.idle_since) >= idle
             {
                 entry.job.intent = Intent::RetryAt(retry);
                 replacements -= 1;
@@ -237,7 +349,7 @@ impl State {
             entry.run = Some(Run {
                 id,
                 transfer,
-                last_data: now,
+                idle_since: Duration::from_secs(now),
                 stopping: false,
             });
             effects.push(Effect::Start {

@@ -1,0 +1,472 @@
+import { ListView } from "std-widgets.slint";
+import { Colors, Glyph, Label, Hint, Action, Meter, Rule, VRule, Panel } from "controls.slint";
+
+export struct Row {
+    number: int, auditing: bool, key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
+    state: int, status: string, down: string, up: string, eta: string, path: string, note: string,
+    seeds: string, peers: string, magnet: string, file-count: int, resume: bool, stop: bool, raise: bool, lower: bool,
+    peer-status: string, peer-sources: string, known: string,
+    live-seeds: string, live-peers: string, estimate-seeds: string, estimate-peers: string,
+}
+export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, path: string }
+export struct Filter { name: string, count: int, glyph: image }
+export struct Sample { down: float, up: float }
+
+export component Sidebar inherits Rectangle {
+    in property <[int]> counts;
+    in property <int> active;
+    in property <string> down;
+    in property <string> up;
+    in property <string> space;
+    in property <image> chart;
+    callback select(int);
+    property <[Filter]> filters: [
+        {name:"Все", count:counts[0], glyph:@image-url("icons/all.svg")},
+        {name:"Загрузка", count:counts[1], glyph:@image-url("icons/download.svg")},
+        {name:"В очереди", count:counts[2], glyph:@image-url("icons/queue.svg")},
+        {name:"Раздача", count:counts[3], glyph:@image-url("icons/upload.svg")},
+        {name:"Остановлено", count:counts[4], glyph:@image-url("icons/stop.svg")},
+        {name:"Ошибки", count:counts[5], glyph:@image-url("icons/warning.svg")}
+    ];
+    VerticalLayout {
+        spacing: 4px; padding-top: 5px;
+        for f[i] in root.filters: Rectangle {
+            height: 39px;
+            border-radius: 8px;
+            property <bool> selected: root.active == i;
+            background: selected ? Colors.selected : mouse.has-hover ? Colors.hover : transparent;
+            animate background { duration: Colors.motion ? 110ms : 0ms; }
+            if selected: Rectangle { x: 0; width: 3px; height: 23px; border-radius: 2px; background: Colors.ink; }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 10px; spacing: 9px;
+                Glyph { cross-axis-self-alignment: center; source: f.glyph; colorize: root.active == i ? Colors.ink : Colors.muted; }
+                Label { text: f.name; color: root.active == i ? Colors.ink : Colors.muted; font-weight: root.active == i ? 600 : 500; horizontal-stretch: 1; }
+                Hint { text: f.count; color: root.active == i ? Colors.ink : Colors.muted; }
+            }
+            mouse := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); } }
+        }
+        Rectangle { vertical-stretch: 1; }
+        Panel {
+            height: 163px;
+            VerticalLayout {
+                padding: 12px; spacing: 5px;
+                HorizontalLayout {
+                    Label { text: "Скорость"; font-weight: 600; }
+                    Hint { text: "60 с"; horizontal-alignment: right; }
+                }
+                Rectangle {
+                    height: 58px;
+                    for k in 3: Rule { y: (k+1) * 18px; }
+                    Image { source: root.chart; image-fit: fill; }
+                }
+                for i in 2: HorizontalLayout {
+                    spacing: 4px;
+                    Glyph { cross-axis-self-alignment: center; width: 15px; height: 15px; source: i == 0 ? @image-url("icons/download.svg") : @image-url("icons/upload.svg"); colorize: i == 0 ? Colors.ink : Colors.green; }
+                    Hint { text: i == 0 ? "Приём" : "Отдача"; }
+                    Label { text: i == 0 ? root.down : root.up; font-size: 12px; font-weight: 600; horizontal-stretch: 1; horizontal-alignment: right; }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 37px; padding-left: 8px; spacing: 7px;
+            Glyph { cross-axis-self-alignment: center; source: @image-url("icons/disk.svg"); }
+            Hint { text: "Свободно " + root.space; horizontal-stretch: 1; }
+        }
+    }
+}
+
+component Heading inherits Rectangle {
+    in property <string> title;
+    in property <int> column;
+    in property <int> sorted;
+    in property <bool> descending;
+    in property <TextHorizontalAlignment> align: left;
+    callback sort(int);
+    callback context(length,length);
+    accessible-role: button;
+    accessible-label: title;
+    accessible-action-default => { sort(column); }
+    property <bool> active: sorted == column;
+    background: mouse.has-hover ? Colors.selected : transparent;
+    border-radius: 5px;
+    Hint {
+        x: 0px; width: root.width;
+        text: root.title + (root.active ? root.descending ? " ↓" : " ↑" : "");
+        horizontal-alignment: root.align;
+        font-weight: root.active ? 600 : 500;
+        color: root.active || mouse.has-hover ? Colors.ink : Colors.muted;
+    }
+    mouse := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.sort(root.column); }
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+}
+
+component Columns inherits Rectangle {
+    min-width: 0px; preferred-width: 1px;
+    in property <bool> header;
+    in property <Row> item;
+    in property <bool> selected;
+    in property <[bool]> columns;
+    in property <int> sorted;
+    in property <bool> descending;
+    in property <int> marker;
+    in property <bool> movable: (item.raise || item.lower) && sorted == 0;
+    callback select;
+    callback open;
+    callback sort(int);
+    callback context(length,length);
+    callback hold;
+    callback drag(int);
+    callback release(bool);
+    height: header ? 36px : 44px;
+    background: header ? Colors.bg : selected ? Colors.selected : area.has-hover ? Colors.hover : transparent;
+    border-radius: 6px;
+    property <color> tone: item.state == 3 ? Colors.green : item.state == 5 ? Colors.red : item.state == 1 ? Colors.ink : Colors.muted;
+    if root.selected: Rectangle { x: 0; width: 3px; height: 29px; border-radius: 2px; background: Colors.ink; }
+    if root.marker != 0: Rectangle { x: 4px; y: root.marker < 0 ? 0px : parent.height - 2px; width: parent.width - 8px; height: 2px; background: Colors.ink; }
+    HorizontalLayout { x: 0; y: 0; width: root.width; height: root.height;
+        padding-left: 8px; padding-right: 17px; spacing: root.width < 900px ? 6px : 9px;
+        Rectangle {
+            width: 30px;
+            if root.header: Heading { title: "№"; column: 0; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.number; horizontal-alignment: center; }
+        }
+        Rectangle {
+            horizontal-stretch: 1; min-width: 0px;
+            if root.header: Heading { title: "Название"; column: 1; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: HorizontalLayout {
+                spacing: 6px;
+                if root.width >= 760px: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/torrent.svg"); colorize: root.tone; width: 16px; height: 16px; }
+                Label { horizontal-stretch: 1; text: root.item.name; font-weight: root.selected ? 600 : 400; }
+            }
+        }
+        if root.columns[0] && root.width >= 702px: Rectangle {
+            width: 65px;
+            if root.header: Heading { title: "Размер"; column: 2; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.size; color: Colors.text; horizontal-alignment: right; }
+        }
+        if root.columns[8]: Rectangle {
+            width: 69px;
+            if root.header: Heading { title: "Скачано"; column: 10; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.downloaded; horizontal-alignment: right; }
+        }
+        if root.columns[1]: Rectangle {
+            width: clamp(root.width * 0.125, 86px, 206px);
+            if root.header: Heading { title: "Прогресс"; column: 3; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: HorizontalLayout {
+                spacing: 4px;
+                Meter { cross-axis-self-alignment: center; horizontal-stretch: 1; progress: root.item.progress; live: root.item.state == 1; tone: root.item.state == 2 ? Colors.ink.transparentize(0.45) : root.tone; }
+                Hint { width: 37px; text: root.item.percent; horizontal-alignment: right; color: Colors.text; }
+            }
+        }
+        if root.columns[2]: Rectangle {
+            width: 103px;
+            if root.header: Heading { title: "Состояние"; column: 4; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Rectangle {
+                height: 25px; width: min(parent.width, status-label.preferred-width + 16px); x: 0px;
+                border-radius: 7px; background: root.tone.transparentize(0.91);
+                status-label := Hint { text: root.item.status; font-weight: 500; color: root.tone; horizontal-alignment: center; }
+            }
+        }
+        if root.columns[6]: Rectangle {
+            width: 69px;
+            if root.header: Heading { title: "Сиды"; column: 5; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.seeds; color: Colors.text; horizontal-alignment: center; }
+        }
+        if root.columns[7]: Rectangle {
+            width: 69px;
+            if root.header: Heading { title: "Пиры"; column: 6; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.peers; color: Colors.text; horizontal-alignment: center; }
+        }
+        if root.columns[3]: Rectangle {
+            width: 77px;
+            if root.header: Heading { title: "Приём"; column: 7; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.down; color: root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: right; }
+        }
+        if root.columns[4] && root.width >= (root.columns[8] ? 865px : 800px): Rectangle {
+            width: 77px;
+            if root.header: Heading { title: "Отдача"; column: 8; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.up; color: root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
+        }
+        if root.columns[5] && root.width >= (root.columns[8] ? 974px : 890px): Rectangle {
+            width: 77px;
+            if root.header: Heading { title: "Осталось"; column: 9; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.eta; color: Colors.muted; horizontal-alignment: right; }
+        }
+    }
+    area := TouchArea {
+        enabled: !root.header;
+        mouse-cursor: root.movable ? (self.pressed ? grabbing : grab) : default;
+        clicked => { root.select(); }
+        double-clicked => { root.open(); }
+        moved => {
+            if self.pressed && root.movable {
+                root.drag(floor(self.mouse-y / root.height));
+            }
+        }
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+            }
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.hold(); }
+            if e.kind == PointerEventKind.cancel { root.release(false); }
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                root.release(self.mouse-x >= 0px && self.mouse-x <= self.width);
+            }
+        }
+    }
+}
+
+export component Transfers inherits Panel {
+    in property <image> mark;
+    in property <[Row]> rows;
+    in property <Row> current;
+    in property <bool> empty;
+    in property <[bool]> columns;
+    in property <int> sorted;
+    in property <bool> descending;
+    in-out property <bool> dragging;
+    private property <int> source-index: -1;
+    private property <int> target-index: -1;
+    callback sort(int);
+    callback open(Row);
+    callback reorder(string,string);
+    callback select(Row);
+    callback context(Row,length,length);
+    callback header-menu(length,length);
+    callback add;
+    VerticalLayout {
+        padding: 6px;
+        Columns { header: true; columns: root.columns;
+            sorted: root.sorted; descending: root.descending;
+            sort(i) => { root.sort(i); }
+            context(x,y) => { root.header-menu(x,y); }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for row[i] in root.rows: Columns {
+                item: row; selected: row.key == root.current.key;
+                sorted: root.sorted;
+                marker: root.target-index == i ? (i < root.source-index ? -1 : 1) : 0;
+                open => { root.open(row); }
+                hold => { root.source-index = i; root.dragging = true; }
+                drag(offset) => {
+                    if root.source-index == i {
+                        root.target-index = i + offset;
+                        if offset == 0 || root.target-index < 0 || root.target-index >= root.rows.length
+                            || !(root.rows[root.target-index].raise || root.rows[root.target-index].lower) {
+                            root.target-index = -1;
+                        }
+                    }
+                }
+                release(ok) => {
+                    if root.source-index == i {
+                        if ok && root.target-index >= 0 && root.target-index < root.rows.length {
+                            root.select(row);
+                            root.reorder(row.key, root.rows[root.target-index].key);
+                        }
+                        root.target-index = -1; root.source-index = -1; root.dragging = false;
+                    }
+                }
+                columns: root.columns;
+                select => { root.select(row); }
+                context(x,y) => { root.context(row,x,y); }
+            }
+        }
+    }
+    if rows.length == 0: VerticalLayout {
+        alignment: center; spacing: 10px; padding-top: 35px;
+        HorizontalLayout { alignment: center;
+            Image { source: root.mark; width: 42px; height: 42px; }
+        }
+        Label { text: root.empty ? "Добавьте первую загрузку" : "Здесь пока пусто"; font-size: 18px; font-weight: 600; horizontal-alignment: center; }
+        if root.empty: Hint { text: "Перетащите файл .torrent или вставьте magnet-ссылку"; horizontal-alignment: center; }
+        if root.empty: HorizontalLayout {
+            alignment: center; Action { width: 130px; primary: true; label: "Добавить"; glyph: @image-url("icons/plus.svg"); clicked => { root.add(); } }
+        }
+    }
+}
+
+export component Inspector inherits Panel {
+    in property <Row> item;
+    callback close;
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            Hint { text: "Карточка"; horizontal-stretch: 1; }
+            Action { width: 28px; height: 28px; glyph: @image-url("icons/close.svg"); clicked => { root.close(); } }
+        }
+        if root.item.key != "": VerticalLayout {
+            spacing: 11px; alignment: start;
+            Label { text: root.item.name; font-size: 16px; font-weight: 600; wrap: word-wrap; max-height: 60px; }
+            HorizontalLayout {
+                Label { text: root.item.status; color: root.item.state == 5 ? Colors.red : Colors.ink; }
+                Label { text: root.item.percent; horizontal-alignment: right; font-weight: 600; }
+            }
+            Meter { progress: root.item.progress; live: root.item.state == 1; tone: root.item.state == 3 ? Colors.green : Colors.ink; }
+            Hint { text: root.item.downloaded + " из " + root.item.size; }
+            Rule {}
+            for entry in [{name:"Приём", value:root.item.down},{name:"Отдача",value:root.item.up},{name:"Осталось",value:root.item.eta},{name:"Сиды", value:root.item.seeds},{name:"Пиры", value:root.item.peers}]: HorizontalLayout {
+                Hint { text: entry.name; }
+                Label { text: entry.value; horizontal-alignment: right; font-weight: 600; }
+            }
+            Hint { text: "В скобках — оценка трекеров"; font-size: 11px; }
+            Rule {}
+            Hint { text: "Папка загрузки"; }
+            Label { text: root.item.path; wrap: char-wrap; max-height: 60px; }
+            if !root.item.note.starts-with("Папка загрузки"): Hint { text: root.item.note; wrap: word-wrap; color: root.item.state == 5 ? Colors.red : Colors.muted; max-height: 85px; }
+        }
+        if root.item.key == "": Hint { text: "Выберите торрент"; }
+        Rectangle { vertical-stretch: 1; }
+    }
+}
+
+component PeerCount inherits Hint {
+    in property <string> value;
+    in property <bool> live;
+    text: value == "" ? "—" : value;
+    color: self.text == "—" ? Colors.muted : live ? Colors.ink : Colors.text;
+    font-weight: 600;
+}
+
+component PeerGroup inherits HorizontalLayout {
+    in property <bool> live;
+    in property <string> seeds;
+    in property <string> peers;
+    in property <length> caption-size;
+    spacing: 4px;
+    Hint { text: root.live ? "Подключено" : "Оценка трекеров"; font-size: root.caption-size; font-weight: 600; color: Colors.text; }
+    Hint { text: "Сиды"; font-size: root.caption-size; }
+    PeerCount { value: root.seeds; live: root.live; font-size: root.caption-size; }
+    Hint { text: "Пиры"; font-size: root.caption-size; }
+    PeerCount { value: root.peers; live: root.live; font-size: root.caption-size; }
+}
+
+component PeerSummary inherits VerticalLayout {
+    in property <Row> item;
+    in property <bool> narrow;
+    private property <length> caption-size: narrow ? 11px : 12px;
+    spacing: 1px;
+    Rectangle {
+        height: 25px; border-radius: 6px; background: Colors.bg;
+        HorizontalLayout {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            padding-left: 8px; padding-right: 8px; spacing: root.narrow ? 5px : 8px; alignment: space-between;
+            PeerGroup { live: true; seeds: root.item.live-seeds; peers: root.item.live-peers; caption-size: root.caption-size; }
+            VRule { height: 15px; cross-axis-self-alignment: center; }
+            PeerGroup { seeds: root.item.estimate-seeds; peers: root.item.estimate-peers; caption-size: root.caption-size; }
+            VRule { height: 15px; cross-axis-self-alignment: center; }
+            HorizontalLayout {
+                spacing: 5px;
+                Hint { text: "Известно адресов"; font-size: root.caption-size; font-weight: 600; color: Colors.text; }
+                PeerCount { value: root.item.known; font-size: root.caption-size; }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 19px; padding-left: 5px; padding-right: 8px; spacing: 7px;
+        Glyph { source: @image-url("icons/net.svg"); width: 15px; height: 15px; cross-axis-self-alignment: center; colorize: Colors.ink; }
+        Hint { text: root.item.peer-status; color: Colors.text; font-weight: 500; min-width: 0px; horizontal-stretch: 1; }
+        Hint { text: "Счётчики не суммируются"; font-size: 11px; }
+    }
+    if root.item.peer-sources != "": HorizontalLayout {
+        height: 16px; padding-left: 27px; padding-right: 8px;
+        Hint { text: root.item.peer-sources; min-width: 0px; horizontal-stretch: 1; }
+    }
+}
+
+export component Details inherits Panel {
+    in property <Row> item;
+    in property <[Line]> lines;
+    in property <[float]> pieces;
+    in property <int> tab;
+    in property <string> summary;
+    callback change-tab(int);
+    callback file-menu(Line,length,length);
+    VerticalLayout {
+        padding-left: 14px; padding-right: 14px; padding-bottom: root.tab == 2 ? 6px : 10px; spacing: 5px;
+        HorizontalLayout {
+            height: 40px; spacing: 10px;
+            for title[i] in ["Обзор", "Файлы", "Пиры", "Трекеры", "Журнал"]: Rectangle {
+                width: title-label.preferred-width + 12px;
+                title-label := Label {
+                    text: title;
+                    horizontal-alignment: center;
+                    color: root.tab == i || area.has-hover ? Colors.ink : Colors.muted;
+                    font-weight: root.tab == i ? 600 : 400;
+                }
+                if root.tab == i: Rectangle { y: parent.height - 2px; height: 2px; background: Colors.ink; }
+                area := TouchArea { mouse-cursor: pointer; clicked => { root.change-tab(i); } }
+            }
+            Hint { horizontal-stretch: 1; text: root.summary; horizontal-alignment: right; }
+        }
+        Rule {}
+        if root.item.key == "" && root.tab != 4: Hint { text: "Выберите торрент в списке"; horizontal-alignment: center; vertical-stretch: 1; }
+        if root.tab == 0 && root.item.key != "": VerticalLayout {
+            spacing: 7px; padding-top: 5px;
+            HorizontalLayout {
+                Label { text: root.item.name; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
+                Hint { text: root.item.downloaded + " из " + root.item.size + "   ·   " + root.item.percent; }
+            }
+            if root.pieces.length > 0: Rectangle {
+                height: 38px; clip: true;
+                property <int> columns: ceil(root.pieces.length / 4);
+                for piece[i] in root.pieces: Rectangle {
+                    width: min(13px, parent.width / parent.columns) - 1px; height: 8px; border-radius: 1.5px;
+                    x: mod(i, parent.columns) * (self.width + 1px); y: floor(i / parent.columns) * 9.5px;
+                    background: piece > 0.999 ? Colors.ink : piece > 0 ? #1eb8d4 : Colors.line;
+                }
+            }
+            if root.pieces.length > 0 && root.height > 179px: HorizontalLayout {
+                spacing: 6px;
+                for name[i] in ["Проверено", "Частично", "Осталось"]: HorizontalLayout {
+                    spacing: 5px;
+                    Rectangle { cross-axis-self-alignment: center; width: 8px; height: 8px; border-radius: 2px; background: i == 0 ? Colors.ink : i == 1 ? #1eb8d4 : Colors.line; }
+                    Hint { text: name; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Hint { text: "Сиды   " + root.item.seeds + "     Пиры   " + root.item.peers; }
+            }
+            Label { text: root.item.note; wrap: word-wrap; font-size: 12px; color: root.item.state == 5 ? Colors.red : Colors.muted; vertical-stretch: 1; }
+        }
+        if root.tab == 1 && root.item.key != "": HorizontalLayout {
+            height: 20px; padding-left: 5px; padding-right: 22px; spacing: 12px;
+            Hint { text: "Имя файла"; horizontal-stretch: 1; }
+            Hint { text: "Размер"; width: 82px; horizontal-alignment: right; }
+            Hint { text: "Прогресс"; width: 76px; horizontal-alignment: right; }
+            Hint { text: "Состояние"; width: 104px; horizontal-alignment: right; }
+        }
+        if root.tab == 2 && root.item.peer-status != "": PeerSummary { item: root.item; narrow: root.width < 740px; }
+        if root.tab != 0 && (root.item.key != "" || root.tab == 4): ListView {
+            vertical-stretch: 1;
+            for line in root.lines: Rectangle {
+                height: root.tab == 2 ? 27px : 31px;
+                border-radius: 6px;
+                background: mouse.has-hover && line.file ? Colors.hover : transparent;
+                mouse := TouchArea {
+                    enabled: line.file;
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                            root.file-menu(line,self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 5px; padding-right: 22px; spacing: 12px;
+                    if line.file: Glyph { source: line.problem ? @image-url("icons/warning.svg") : @image-url("icons/file.svg"); colorize: line.problem ? Colors.red : Colors.muted; cross-axis-self-alignment: center; width: 15px; height: 15px; }
+                    Label { text: line.name; min-width: 0px; horizontal-stretch: 1; color: line.file && !line.selected ? Colors.muted : Colors.text; }
+                    if line.file: Hint { text: line.size; width: 82px; horizontal-alignment: right; }
+                    if line.file: Hint { text: line.progress; width: 76px; horizontal-alignment: right; }
+                    if line.file: Hint { text: line.value; width: 104px; color: line.problem ? Colors.red : line.progress == "100%" ? Colors.green : Colors.muted; horizontal-alignment: right; }
+                    if !line.file: Hint { text: line.value; horizontal-alignment: right; }
+                }
+            }
+        }
+    }
+}

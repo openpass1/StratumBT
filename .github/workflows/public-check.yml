@@ -1,0 +1,42 @@
+name: Public Debian interoperability
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  debian:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --locked -p shardis-engine --example public_probe
+      - name: Fetch current Debian netinst metadata from Debian
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import urllib.request
+
+          base = 'https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/'
+          def fetch(name):
+              with urllib.request.urlopen(base + name, timeout=30) as reply:
+                  body = reply.read(2097153)
+                  if not reply.url.startswith('https://') or len(body) > 2097152:
+                      raise ValueError('Unexpected response')
+                  return body
+
+          name = re.search(rb'href="(debian-[0-9.]+-amd64-netinst\.iso\.torrent)"', fetch(''))
+          if not name:
+              raise RuntimeError('No current Debian netinst torrent')
+          torrent = name[1].decode('ascii')
+          print(torrent)
+          pathlib.Path('sample.torrent').write_bytes(fetch(torrent))
+          PY
+      - name: Verify one public piece in memory
+        timeout-minutes: 2
+        run: target/debug/examples/public_probe sample.torrent

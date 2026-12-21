@@ -1,4 +1,4 @@
-//! Queue, preferences and local session state for StratumBiT.
+//! Queue, preferences and local session state for Shardis.
 //!
 //! The application owns one [Queue]. Feed it user commands, backend reports
 //! and periodic [Input::Tick]s. Execute the returned [Effect]s in order.
@@ -8,7 +8,7 @@ mod model;
 mod scheduler;
 mod store;
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 pub use model::*;
 use scheduler::State;
@@ -54,6 +54,34 @@ impl Queue {
     /// Priority order. Display sorting should be applied to a separate view.
     pub fn entries(&self) -> &[Entry] {
         &self.state.entries
+    }
+
+    /// A valid new block keeps a slow transfer alive before a full piece can
+    /// be verified. No persistent byte counter changes until verification.
+    pub fn note_activity(&mut self, now: u64, id: RunId) {
+        if let Some(run) = self.active_download(id) {
+            run.idle_since = Duration::from_secs(now);
+        }
+    }
+
+    /// Exclude only time spent ready to send a request but waiting on a
+    /// local rate limit. Report each interval once. Unlike note_activity
+    /// this preserves any prior idle time and never updates byte counters.
+    pub fn discount_rate_wait(&mut self, now: u64, id: RunId, waited: Duration) {
+        if let Some(run) = self.active_download(id) {
+            // A progress report may already have reset this timer on the
+            // same tick. Never apply an old wait to a future idle interval.
+            let elapsed = Duration::from_secs(now).saturating_sub(run.idle_since);
+            run.idle_since += waited.min(elapsed);
+        }
+    }
+
+    fn active_download(&mut self, id: RunId) -> Option<&mut Run> {
+        self.state
+            .entries
+            .iter_mut()
+            .filter_map(|e| e.run.as_mut())
+            .find(|r| r.id == id && !r.stopping && r.transfer == Transfer::Download)
     }
 
     /// `now` is Unix time in seconds. Use one clock for ticks and reports.

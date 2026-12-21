@@ -3,7 +3,7 @@ name = "stratum-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "StratumBiT queue, preferences and local session state"
+description = "Shardis queue, preferences and local session state"
 
 [lints]
 workspace = true

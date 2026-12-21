@@ -1,0 +1,17 @@
+name: Prepare static libtorrent
+description: Build the native 2.0 release library for the Rust MSVC target
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@v5
+      id: cache
+      with:
+        path: ${{ runner.temp }}/shardis-native/vcpkg/installed/x64-shardis
+        key: shardis-static-x64-${{ hashFiles('native/**') }}
+    - shell: pwsh
+      run: ./native/prepare.ps1 -Root "$env:RUNNER_TEMP/shardis-native"
+    - uses: actions/cache/save@v5
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: ${{ runner.temp }}/shardis-native/vcpkg/installed/x64-shardis
+        key: ${{ steps.cache.outputs.cache-primary-key }}
