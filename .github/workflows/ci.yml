@@ -46,6 +46,9 @@ jobs:
           cargo +stable test --locked -p shardis --lib -- --nocapture engine::shardis::concurrent:: engine::shardis::inbound::interrupted:: engine::shardis::inbound::repair::
       - name: Resume single-file repairs after switching between all three engines
         run: cargo +stable test --locked -p shardis --lib repair_survives_engine_switch -- --ignored --nocapture
+      - name: Recover from an unclean test process exit before and after a queue update
+        timeout-minutes: 6
+        run: cargo +stable test --locked -p shardis --lib repair_after_unclean_exit -- --ignored --nocapture
       - name: Exercise TCP uploads, Stop with a stalled reader and 40 upload workers
         run: |
           cargo +stable test --locked -p shardis --lib -- --include-ignored --nocapture five_sustained_uploads stop_with_a_pending_write forty_backlogged_senders

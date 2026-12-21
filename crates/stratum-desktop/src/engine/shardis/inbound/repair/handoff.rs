@@ -1,6 +1,7 @@
 //! Change the selected backend during a partial, scoped download. Each
 //! receiver must verify scratch storage before making its own requests.
 mod checkpoint;
+mod unclean;
 
 use super::*;
 use crate::engine::{Phase, tests::local};
@@ -142,9 +143,6 @@ async fn switch(home: &Path, from: EngineKind, to: EngineKind, damage: bool) -> 
     let job = prepare(&mut engine, home).await?;
     let entry = &engine.queue.entries()[0];
     let key = entry.torrent().key.clone();
-    let scratch = Path::new(&entry.torrent().source)
-        .with_extension("parts")
-        .join("0");
     engine.repair(key.clone(), Some(1)).await?;
     wait_live(&mut engine, 0).await?;
     let mut bits = [0; PIECES / 8];
@@ -159,19 +157,35 @@ async fn switch(home: &Path, from: EngineKind, to: EngineKind, damage: bool) -> 
         engine.shutdown().await
     };
     tokio::try_join!(no_extra_requests(peer), stop)?;
+    resume_and_check(home, job, Queue::open(&db)?, (from, to), damage, PARTIAL).await
+}
+
+async fn resume_and_check(
+    home: &Path,
+    job: Job,
+    queue: Queue,
+    (from, to): (EngineKind, EngineKind),
+    damage: bool,
+    saved: u64,
+) -> Result<()> {
+    assert_eq!(queue.settings().engine, to);
+    assert_eq!(queue.entries().len(), 1);
+    let entry = &queue.entries()[0];
+    let key = entry.torrent().key.clone();
+    let scratch = Path::new(&entry.torrent().source)
+        .with_extension("parts")
+        .join("0");
     check_disk(&job, &scratch, false)?;
     if damage {
         let mut bytes = fs::read(&scratch)?;
         bytes[0] ^= 1;
         fs::write(&scratch, bytes)?;
     }
-    let queue = Queue::open(&db)?;
-    assert_eq!(queue.settings().engine, to);
-    let entry = &queue.entries()[0];
     assert_eq!(entry.status(), Status::Queued);
+    assert!(!entry.complete());
     assert_eq!(entry.torrent().files, [1, 2]);
     assert_eq!(entry.repair_file(), Some(1));
-    assert_eq!(entry.repair_downloaded(), Some(PARTIAL));
+    assert_eq!(entry.repair_downloaded(), Some(saved));
     assert_eq!(entry.downloaded(), OTHER as u64);
     let mut engine = receiver(home, queue).await?;
     assert_eq!(engine.running_engine(), to);
@@ -217,7 +231,7 @@ async fn switch(home: &Path, from: EngineKind, to: EngineKind, damage: bool) -> 
         engine.shutdown().await
     };
     tokio::try_join!(no_extra_requests(source), finish)?;
-    let queue = Queue::open(&db)?;
+    let queue = Queue::open(home.join("queue.sqlite"))?;
     let restored = &queue.entries()[0];
     assert!(restored.complete());
     assert_eq!(restored.torrent().files, [1, 2]);
