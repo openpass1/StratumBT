@@ -18,7 +18,7 @@ export struct Options {
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
 export component App inherits Window {
-    title: logo.product; icon: logo.mark;
+    title: root.modal == 3 ? "Добавить торрент — Shardis" : logo.product; icon: logo.mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
     default-font-family: "Segoe UI"; default-font-size: 13px;
@@ -97,6 +97,15 @@ export component App inherits Window {
     in-out property <string> error-message;
     in-out property <string> magnet;
     in-out property <string> folder;
+    callback open-document(string) -> bool;
+    callback next-document();
+    in-out property <bool> waiting-documents;
+    Timer {
+        interval: 100ms;
+        running: root.waiting-documents && root.modal == 0 && !root.pending-action && !root.updating;
+        triggered => { root.next-document(); }
+    }
+    in-out property <int> preview-request;
     in property <string> incoming;
     in property <[Choice]> choices;
     in property <string> selection;
