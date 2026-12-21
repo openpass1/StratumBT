@@ -41,9 +41,9 @@ jobs:
           cache-on-failure: true
       - run: cargo +stable fmt --all --check
       - run: cargo +stable test --locked --workspace --all-targets
-      - name: Recheck shared pacing, Stop, failed writes and verified progress across restart
+      - name: Recheck shared pacing, Stop, failed writes and single-file recovery across restart
         run: |
-          cargo +stable test --locked -p shardis --lib -- --nocapture engine::shardis::concurrent:: engine::shardis::inbound::interrupted::
+          cargo +stable test --locked -p shardis --lib -- --nocapture engine::shardis::concurrent:: engine::shardis::inbound::interrupted:: engine::shardis::inbound::repair::
       - name: Exercise TCP uploads, Stop with a stalled reader and 40 upload workers
         run: |
           cargo +stable test --locked -p shardis --lib -- --include-ignored --nocapture five_sustained_uploads stop_with_a_pending_write forty_backlogged_senders

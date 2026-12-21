@@ -532,17 +532,105 @@ fn interruptions_preserve_selection_bytes_on_completion_seed_and_single_file_rep
 
     q.apply(7, Report(run(&q, "a"), Failed("disk".into())))
         .unwrap();
-    q.apply(
-        8,
-        Repair {
-            key: "a".into(),
-            file: Some(2),
-        },
-    )
-    .unwrap();
+    let repair = |file| Repair {
+        key: "a".into(),
+        file,
+    };
+    q.apply(8, repair(Some(2))).unwrap();
+    assert_eq!(entry(&q, "a").downloaded(), 20);
+    assert_eq!(entry(&q, "a").repair_downloaded(), Some(0));
     q.apply(9, interrupted(run(&q, "a"), 99, Some("repair")))
         .unwrap();
     assert_eq!(entry(&q, "a").status(), Status::Failed("repair"));
     assert_eq!(entry(&q, "a").repair_file(), Some(2));
+    assert_eq!(entry(&q, "a").repair_downloaded(), Some(99));
+    assert_eq!(entry(&q, "a").downloaded(), 20);
+
+    q.apply(10, repair(None)).unwrap();
+    assert_eq!(entry(&q, "a").repair_file(), None);
+    assert_eq!(entry(&q, "a").repair_downloaded(), None);
     assert_eq!(entry(&q, "a").downloaded(), 0);
+}
+
+#[test]
+fn only_a_full_check_can_complete_the_selection_after_a_single_file_repair() {
+    let mut q = queue(&[]);
+    let mut torrent = Torrent::new("a", "a.torrent");
+    torrent.files = vec![1, 3];
+    q.apply(0, Add(torrent)).unwrap();
+    let previous = run(&q, "a");
+    assert!(matches!(
+        q.apply(
+            0,
+            CheckFailed {
+                key: "a".into(),
+                reason: "stale".into(),
+            }
+        ),
+        Err(Error::Busy)
+    ));
+    q.apply(1, interrupted(previous, 80, Some("missing")))
+        .unwrap();
+    assert!(matches!(
+        q.apply(
+            1,
+            Repair {
+                key: "a".into(),
+                file: Some(2),
+            }
+        ),
+        Err(Error::Invalid(_))
+    ));
+    q.apply(
+        2,
+        Repair {
+            key: "a".into(),
+            file: Some(3),
+        },
+    )
+    .unwrap();
+    let repair = run(&q, "a");
+    q.apply(3, Report(previous, Progress { downloaded: 100 }))
+        .unwrap();
+    for (report, expected) in [
+        (Progress { downloaded: 12 }, 12),
+        (Progress { downloaded: 8 }, 12),
+        (VerifiedIncomplete { downloaded: 4 }, 4),
+        (Progress { downloaded: 7 }, 7),
+    ] {
+        q.apply(3, Report(repair, report)).unwrap();
+        assert_eq!(entry(&q, "a").repair_downloaded(), Some(expected));
+        assert_eq!(entry(&q, "a").transfer_downloaded(), expected);
+        assert_eq!(entry(&q, "a").downloaded(), 80);
+    }
+    let effects = q
+        .apply(4, Report(repair, Completed { downloaded: 17 }))
+        .unwrap();
+    assert_eq!(effects, [Effect::Stop { run: repair }]);
+    q.apply(5, Report(repair, Stopped)).unwrap();
+    let a = entry(&q, "a");
+    assert!(!a.complete());
+    assert_eq!(a.status(), Status::Stopped);
+    assert_eq!(a.downloaded(), 80);
+    assert_eq!(a.repair_file(), Some(3));
+    assert_eq!(a.repair_downloaded(), Some(17));
+    assert_eq!(a.torrent().files, [1, 3]);
+
+    q.apply(
+        6,
+        Checked {
+            key: "a".into(),
+            downloaded: 97,
+            problem: None,
+            seed: true,
+        },
+    )
+    .unwrap();
+    let a = entry(&q, "a");
+    assert!(a.complete());
+    assert_eq!(a.status(), Status::Seeding);
+    assert_eq!(a.downloaded(), 97);
+    assert_eq!(a.transfer_downloaded(), 97);
+    assert_eq!(a.repair_file(), None);
+    assert_eq!(a.repair_downloaded(), None);
 }

@@ -392,3 +392,166 @@ fn failed_interruption_commit_rolls_back_the_counter_and_slot_handoff() {
         assert_eq!(q.entries()[1].status(), restored);
     }
 }
+
+#[test]
+fn repair_progress_and_interrupted_stop_persist_both_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repair.sqlite");
+    let mut q = Queue::open(&path).unwrap();
+    q.apply(0, add("a")).unwrap();
+    let original = q.entries()[0].run_id().unwrap();
+    q.apply(1, Report(original, Progress { downloaded: 90 }))
+        .unwrap();
+    q.apply(2, Report(original, Failed("missing".into())))
+        .unwrap();
+    q.apply(
+        3,
+        Repair {
+            key: "a".into(),
+            file: Some(1),
+        },
+    )
+    .unwrap();
+    let repair = q.entries()[0].run_id().unwrap();
+    q.apply(4, Report(repair, Progress { downloaded: 5 }))
+        .unwrap();
+    drop(q);
+
+    let mut q = Queue::open(&path).unwrap();
+    assert_eq!(q.entries()[0].downloaded(), 90);
+    assert_eq!(q.entries()[0].repair_downloaded(), Some(5));
+    q.apply(5, Tick).unwrap();
+    let resumed = q.entries()[0].run_id().unwrap();
+    q.apply(6, Stop("a".into())).unwrap();
+    let stopped = Interrupted {
+        downloaded: 11,
+        failure: None,
+    };
+    q.apply(7, Report(resumed, stopped)).unwrap();
+    drop(q);
+
+    let q = Queue::open(path).unwrap();
+    let a = &q.entries()[0];
+    assert_eq!(a.status(), Status::Stopped);
+    assert_eq!(a.downloaded(), 90);
+    assert_eq!(a.repair_file(), Some(1));
+    assert_eq!(a.repair_downloaded(), Some(11));
+    assert!(!a.complete());
+}
+
+#[test]
+fn only_legacy_single_file_repairs_move_downloaded_to_the_file_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    drop(Queue::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    for (pos, key) in ["legacy", "ordinary", "current"].into_iter().enumerate() {
+        let mut job = serde_json::json!({
+            "torrent": Torrent::new(key, "a.torrent"),
+            "downloaded": 23,
+            "complete": false,
+            "intent": "Stopped",
+        });
+        if key != "ordinary" {
+            job["repair_file"] = 0.into();
+            // A contradictory legacy flag is never permission to seed.
+            job["complete"] = true.into();
+        }
+        if key == "current" {
+            job["repair_downloaded"] = 0.into();
+        }
+        db.execute(
+            "INSERT INTO queue VALUES (?1, ?2)",
+            (pos as i64, job.to_string()),
+        )
+        .unwrap();
+    }
+    drop(db);
+    let q = Queue::open(path).unwrap();
+    assert!(q.entries().iter().all(|entry| !entry.complete()));
+    let counters = q
+        .entries()
+        .iter()
+        .map(|e| (e.downloaded(), e.repair_file(), e.repair_downloaded()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        counters,
+        [
+            (0, Some(0), Some(23)),
+            (23, None, None),
+            (23, Some(0), Some(0))
+        ]
+    );
+}
+
+#[test]
+fn retrying_a_failed_audit_commit_preserves_the_file_and_the_original_selection() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("audit.sqlite");
+    let mut q = Queue::open(&path).unwrap();
+    q.apply(0, add("a")).unwrap();
+    let original = q.entries()[0].run_id().unwrap();
+    q.apply(
+        1,
+        Report(
+            original,
+            Interrupted {
+                downloaded: 80,
+                failure: Some("missing".into()),
+            },
+        ),
+    )
+    .unwrap();
+    q.apply(
+        2,
+        Repair {
+            key: "a".into(),
+            file: Some(1),
+        },
+    )
+    .unwrap();
+    let repair = q.entries()[0].run_id().unwrap();
+    q.apply(3, Stop("a".into())).unwrap();
+    q.apply(
+        4,
+        Report(
+            repair,
+            Interrupted {
+                downloaded: 12,
+                failure: None,
+            },
+        ),
+    )
+    .unwrap();
+    drop(q);
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_audit BEFORE UPDATE ON queue
+         BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let error = CheckFailed {
+        key: "a".into(),
+        reason: "unreadable".into(),
+    };
+    let mut q = Queue::open(&path).unwrap();
+    assert!(matches!(q.apply(5, error.clone()), Err(Error::Storage(_))));
+    assert_eq!(q.entries()[0].status(), Status::Stopped);
+    drop(q);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP TRIGGER reject_audit").unwrap();
+    drop(db);
+    let mut q = Queue::open(&path).unwrap();
+    assert_eq!(q.entries()[0].status(), Status::Stopped);
+    assert!(q.apply(6, error).unwrap().is_empty());
+    drop(q);
+    let q = Queue::open(path).unwrap();
+    let entry = &q.entries()[0];
+    assert_eq!(entry.status(), Status::Failed("unreadable"));
+    assert_eq!(entry.repair_file(), Some(1));
+    assert_eq!(entry.repair_downloaded(), Some(12));
+    assert_eq!(entry.downloaded(), 80);
+    assert!(!entry.complete());
+}

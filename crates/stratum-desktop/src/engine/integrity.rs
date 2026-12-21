@@ -133,13 +133,24 @@ impl Engine {
         };
         self.apply(Input::Stop(key.clone())).await?;
         let mut guard = files::reserve_repair(&t, &meta, file)?;
-        let effects = self.queue.apply(
-            super::now(),
+        // Repeating the file menu command resumes the previous selection
+        // unless we just had to create a new, empty file on disk.
+        let command = if file.is_some()
+            && !guard.created_files()
+            && self
+                .queue
+                .entries()
+                .iter()
+                .any(|entry| entry.torrent().key == key && entry.repair_file() == file)
+        {
+            Input::Resume(key.clone())
+        } else {
             Input::Repair {
                 key: key.clone(),
                 file,
-            },
-        )?;
+            }
+        };
+        let effects = self.queue.apply(super::now(), command)?;
         guard.committed = true;
         self.integrity.clear(&key);
         // Existing scans refer to the old reservations.
@@ -157,13 +168,15 @@ impl Engine {
         ));
         let downloaded = audit.verified;
         self.integrity.reports.insert(key.clone(), audit);
-        self.apply(Input::Checked {
+        // The check worker is gone. Keep its result until SQLite commits
+        // it, just as we do for a terminated transfer.
+        self.pending.push_back(Input::Checked {
             key,
             downloaded,
             problem,
             seed,
-        })
-        .await
+        });
+        self.drain().await
     }
 
     pub(super) async fn poll_integrity(&mut self) -> Result<()> {
@@ -176,18 +189,17 @@ impl Engine {
             .collect();
         for key in ready {
             let mut check = self.integrity.checks.remove(&key).unwrap();
-            match (&mut check.task).await? {
+            match (&mut check.task)
+                .await
+                .context("Сбой задачи проверки")
+                .and_then(|r| r)
+            {
                 Ok(result) => self.publish_check(key, result, check.seed).await?,
                 Err(error) => {
                     let reason = format!("Проверка не удалась · {error:#}");
                     self.record(reason.clone());
-                    self.apply(Input::Checked {
-                        key,
-                        downloaded: 0,
-                        problem: Some(reason),
-                        seed: false,
-                    })
-                    .await?;
+                    self.pending.push_back(Input::CheckFailed { key, reason });
+                    self.drain().await?;
                 }
             }
         }

@@ -39,11 +39,11 @@ impl State {
     pub fn progress(&self, id: RunId, downloaded: u64, now: u64) -> Option<(usize, Entry)> {
         let i = self.entries.iter().position(|e| e.run_id() == Some(id))?;
         let current = &self.entries[i];
-        if current.job.complete || downloaded <= current.job.downloaded {
+        if current.job.complete || downloaded <= current.transfer_downloaded() {
             return None;
         }
         let mut next = current.clone();
-        next.job.downloaded = downloaded;
+        *next.job.transfer_counter() = downloaded;
         next.run.as_mut()?.idle_since = Duration::from_secs(now);
         Some((i, next))
     }
@@ -78,6 +78,7 @@ impl State {
                         torrent: torrent.into(),
                         downloaded: 0,
                         repair_file: None,
+                        repair_downloaded: None,
                         complete: false,
                         intent: if self.settings.auto_start {
                             Intent::Enabled
@@ -117,6 +118,7 @@ impl State {
                     return Err(Error::Busy);
                 }
                 entry.job.repair_file = None;
+                entry.job.repair_downloaded = None;
                 entry.job.downloaded = downloaded;
                 entry.job.complete = problem.is_none();
                 entry.job.intent = match problem {
@@ -125,15 +127,31 @@ impl State {
                     None => Intent::Stopped,
                 };
             }
+            Input::CheckFailed { key, reason } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run.is_some() {
+                    return Err(Error::Busy);
+                }
+                entry.job.complete = false;
+                entry.job.intent = Intent::Failed(reason);
+            }
             Input::Repair { key, file } => {
                 let i = self.index(&key)?;
                 let entry = &mut self.entries[i];
                 if entry.run.is_some() {
                     return Err(Error::Busy);
                 }
+                let selected = &entry.torrent().files;
+                if !selected.is_empty() && file.is_some_and(|id| !selected.contains(&id)) {
+                    return Err(Error::Invalid("repair file is outside the selection"));
+                }
                 entry.job.repair_file = file;
+                entry.job.repair_downloaded = file.map(|_| 0);
                 entry.job.complete = false;
-                entry.job.downloaded = 0;
+                if file.is_none() {
+                    entry.job.downloaded = 0;
+                }
                 entry.job.intent = Intent::Enabled;
             }
             Input::Stop(key) => {
@@ -179,8 +197,7 @@ impl State {
                 };
                 let run = entry.run.as_mut().expect("matched an existing run");
                 // A final checkpoint is valid only for a real termination.
-                // A file repair has a different selection, and a seed's
-                // counter was already committed by the completion report.
+                // A seed's counter was committed by the completion report.
                 let report = if let Report::Interrupted {
                     downloaded,
                     failure,
@@ -189,11 +206,8 @@ impl State {
                     if !run.stopping && failure.is_none() {
                         return Ok(vec![]);
                     }
-                    if run.transfer == Transfer::Download
-                        && !entry.job.complete
-                        && entry.job.repair_file.is_none()
-                    {
-                        entry.job.downloaded = downloaded;
+                    if run.transfer == Transfer::Download && !entry.job.complete {
+                        *entry.job.transfer_counter() = downloaded;
                     }
                     failure.map_or(Report::Stopped, Report::Failed)
                 } else {
@@ -203,7 +217,7 @@ impl State {
                     Report::Checking if !run.stopping => run.idle_since = Duration::from_secs(now),
                     Report::VerifiedIncomplete { downloaded } if !run.stopping => {
                         entry.job.complete = false;
-                        entry.job.downloaded = downloaded;
+                        *entry.job.transfer_counter() = downloaded;
                         run.idle_since = Duration::from_secs(now);
                         // A former seed needs a download slot before it can
                         // connect to peers again. Reconcile will restart it.
@@ -215,9 +229,12 @@ impl State {
                         }
                         entry.run = None;
                     }
-                    Report::Completed { .. } if entry.job.repair_file.is_some() => {
+                    Report::Completed { downloaded } if entry.job.repair_file.is_some() => {
                         // Only a check of the original selection can complete the job.
-                        entry.job.intent = Intent::Stopped;
+                        entry.job.repair_downloaded = Some(downloaded);
+                        if !run.stopping {
+                            entry.job.intent = Intent::Stopped;
+                        }
                     }
                     Report::Completed { downloaded } if !entry.job.complete => {
                         entry.job.complete = true;

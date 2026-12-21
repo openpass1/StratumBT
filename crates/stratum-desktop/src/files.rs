@@ -341,6 +341,12 @@ pub struct Reservations {
     pub committed: bool,
 }
 
+impl Reservations {
+    pub(crate) fn created_files(&self) -> bool {
+        !self.created.is_empty()
+    }
+}
+
 impl Drop for Reservations {
     fn drop(&mut self) {
         if !self.committed {

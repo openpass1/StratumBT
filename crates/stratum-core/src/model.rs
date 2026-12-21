@@ -210,6 +210,18 @@ pub(crate) struct Job {
     /// Limit a recovery run to one file without losing the original selection.
     #[serde(default)]
     pub repair_file: Option<u32>,
+    /// Present only for a single-file recovery. The last total over the
+    /// original selection remains unchanged until its next full check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_downloaded: Option<u64>,
+}
+
+impl Job {
+    pub fn transfer_counter(&mut self) -> &mut u64 {
+        self.repair_downloaded
+            .as_mut()
+            .unwrap_or(&mut self.downloaded)
+    }
 }
 
 /// Unique for one attempt within a session database, including across restarts.
@@ -257,8 +269,19 @@ impl Entry {
         &self.job.torrent
     }
 
+    /// Last known byte count for the original selection.
     pub fn downloaded(&self) -> u64 {
         self.job.downloaded
+    }
+
+    /// Verified bytes of the file being repaired, excluding adjacent files.
+    pub fn repair_downloaded(&self) -> Option<u64> {
+        self.job.repair_downloaded
+    }
+
+    /// Byte count with the same scope as reports from this transfer.
+    pub fn transfer_downloaded(&self) -> u64 {
+        self.repair_downloaded().unwrap_or(self.downloaded())
     }
 
     pub fn repair_file(&self) -> Option<u32> {
@@ -315,6 +338,11 @@ pub enum Input {
         downloaded: u64,
         problem: Option<String>,
         seed: bool,
+    },
+    /// No reliable audit result was obtained. Keep both counters and scope.
+    CheckFailed {
+        key: String,
+        reason: String,
     },
     Repair {
         key: String,

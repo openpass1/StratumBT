@@ -223,12 +223,12 @@ impl Engine {
                     .iter()
                     .find(|e| e.run_id() == Some(run))
                 && entry.status() == Status::Downloading
-                && entry.repair_file().is_none()
-                && entry.downloaded() != downloaded
+                && (entry.transfer_downloaded() != downloaded || !self.pending.is_empty())
             {
                 // A recheck may have found less than the saved byte count.
-                // The ordinary progress fast path accepts increases only.
-                let report = if downloaded < entry.downloaded() {
+                // A pending recheck can also lower it before this report
+                // is applied, even if it still looks current here.
+                let report = if downloaded < entry.transfer_downloaded() {
                     Report::VerifiedIncomplete { downloaded }
                 } else {
                     Report::Progress { downloaded }

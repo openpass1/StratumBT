@@ -1,11 +1,15 @@
 mod peers;
+#[cfg(test)]
+mod repair;
 
 use std::{borrow::Cow, collections::VecDeque, num::NonZeroU32, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use shardis::engine::{Engine, Phase, now};
 use slint::{Model, ModelRc, SharedString, VecModel};
-use stratum_core::{EngineKind, Palette, Settings, Status, Theme, UpdateChannel, UploadLimit};
+use stratum_core::{
+    EngineKind, Entry, Palette, Settings, Status, Theme, UpdateChannel, UploadLimit,
+};
 
 use crate::{App, EngineChoice, Line, Options, Row, Sample, UploadMode};
 
@@ -182,6 +186,23 @@ fn time(n: u64) -> String {
     }
 }
 
+// The queue keeps the last whole-selection result during a file repair.
+// Only the remaining bytes of the active selection contribute to the ETA.
+fn remaining_time(entry: &Entry, total: u64, repair_size: Option<u64>, rate: u64) -> Option<u64> {
+    if rate == 0 || entry.status() != Status::Downloading {
+        return None;
+    }
+    let size = if entry.repair_file().is_some() {
+        repair_size?
+    } else {
+        total
+    };
+    Some(
+        size.saturating_sub(entry.transfer_downloaded())
+            .div_ceil(rate),
+    )
+}
+
 #[derive(Default)]
 pub struct View {
     pub key: String,
@@ -314,15 +335,29 @@ impl View {
                 continue;
             }
             let stored = entry.downloaded().min(total);
+            // Padding entries are absent from the file list. Look up the
+            // original torrent ID, not the visible row number.
+            let repair_size = entry.repair_file().and_then(|id| {
+                let files = &meta?.files;
+                let index = files.binary_search_by_key(&id, |f| f.id).ok()?;
+                Some(files[index].size)
+            });
+            let eta = remaining_time(entry, total, repair_size, d);
             let path = t.directory.as_deref().unwrap_or_default();
-            let note = match status {
+            let label = if checking {
+                "Проверка"
+            } else if entry.repair_file().is_some() && state == 1 {
+                "Докачка"
+            } else {
+                label
+            };
+            let mut note = match status {
                 Status::RetryAt(at) => format!(
                     "Нет новых данных. Возврат в очередь через {}",
                     time(at.saturating_sub(now()))
                 ),
                 Status::Failed(msg) => msg.to_string(),
                 _ if checking => "Проверяем файлы на диске".into(),
-                _ if entry.repair_file().is_some() => "Восстанавливаем выбранный файл".into(),
                 _ if entry.complete() && audit.is_some() => {
                     "Проверено · все выбранные файлы совпадают".into()
                 }
@@ -334,8 +369,16 @@ impl View {
                 {
                     peers::status(status, live, now())
                 }
+                _ if entry.repair_file().is_some() => label.into(),
                 _ => format!("Папка загрузки   ·   {path}"),
             };
+            if let (Some(n), Some(size)) = (entry.repair_downloaded(), repair_size) {
+                note.push_str(&format!(
+                    " · выбранный файл {} из {}",
+                    bytes(n.min(size)),
+                    bytes(size)
+                ));
+            }
             let progress = if total > 0 {
                 stored as f64 / total as f64
             } else {
@@ -343,13 +386,6 @@ impl View {
             };
             let movable = eligible(&entry);
             let name = meta.map_or(t.key.as_str(), |m| m.name.as_str());
-            let label = if checking {
-                "Проверка"
-            } else if entry.repair_file().is_some() && state == 1 {
-                "Докачка"
-            } else {
-                label
-            };
             let rank = match self.column {
                 1 => Some(SortValue::Text(name.to_lowercase())),
                 2 => Some(SortValue::Number(total.into())),
@@ -363,8 +399,7 @@ impl View {
                     .then_some(SortValue::Members(live.map(|_| peers), totals.peers)),
                 7 => Some(SortValue::Number(d.into())),
                 8 => Some(SortValue::Number(u.into())),
-                9 => (d > 0 && !entry.complete())
-                    .then(|| SortValue::Number((total - stored).div_ceil(d).into())),
+                9 => eta.map(|seconds| SortValue::Number(seconds.into())),
                 10 => Some(SortValue::Number(stored.into())),
                 _ => Some(SortValue::Number(index as u128)),
             };
@@ -377,7 +412,11 @@ impl View {
                     name: name.into(),
                     size: bytes(total).into(),
                     downloaded: bytes(stored).into(),
-                    progress: progress as f32,
+                    progress: if entry.repair_file().is_some() {
+                        progress.min(0.99) as f32
+                    } else {
+                        progress as f32
+                    },
                     percent: format!(
                         "{}%",
                         if entry.complete() {
@@ -391,11 +430,7 @@ impl View {
                     status: label.into(),
                     down: speed(d),
                     up: speed(u),
-                    eta: if d == 0 || entry.complete() {
-                        "—".into()
-                    } else {
-                        time((total - stored).div_ceil(d)).into()
-                    },
+                    eta: eta.map_or_else(|| "—".into(), |seconds| time(seconds).into()),
                     path: path.into(),
                     note: note.into(),
                     seeds: member_count(live.map(|_| seeds), totals.seeds),
@@ -464,16 +499,19 @@ impl View {
                         for file in &m.files {
                             let selected =
                                 t.files.is_empty() || t.files.binary_search(&file.id).is_ok();
-                            let count = stats
-                                .as_ref()
-                                .and_then(|s| s.file_progress.get(file.id as usize))
-                                .copied();
+                            let count = match entry.repair_file() {
+                                Some(id) if id == file.id => entry.repair_downloaded(),
+                                Some(_) => None,
+                                None => stats
+                                    .and_then(|s| s.file_progress.get(file.id as usize))
+                                    .copied(),
+                            };
                             let report = engine.audit(&self.key);
                             let missing = report.is_some_and(|a| a.missing.contains(&file.id));
                             let mismatch = report.is_some_and(|a| a.mismatched.contains(&file.id));
                             let in_scope = entry.repair_file().is_none_or(|id| id == file.id);
-                            let count = count.filter(|_| in_scope);
                             let done = selected
+                                && entry.repair_file().is_none()
                                 && !missing
                                 && !mismatch
                                 && (entry.complete() || count == Some(file.size));

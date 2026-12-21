@@ -26,6 +26,7 @@ fn state(engine: &Engine, run: RunId) -> Arc<super::super::State> {
 enum End {
     Stop,
     Exit,
+    PendingRecheckAndExit,
     Fail,
     FailAndExit,
     PendingAndExit,
@@ -104,6 +105,25 @@ async fn interrupt(engine: &mut Engine, job: &Job, end: End) -> Result<()> {
             assert!(engine.pending.is_empty());
             assert!(engine.active.is_empty());
         }
+    } else if matches!(end, End::PendingRecheckAndExit) {
+        // The saved counter and the final verified count coincide, but
+        // an uncommitted scan in between found that the data was missing.
+        use stratum_core::Report;
+        engine.queue.apply(
+            crate::engine::now(),
+            Input::Report(
+                id,
+                Report::Progress {
+                    downloaded: VERIFIED,
+                },
+            ),
+        )?;
+        engine.pending.push_back(Input::Report(
+            id,
+            Report::VerifiedIncomplete { downloaded: 0 },
+        ));
+        engine.shutdown().await?;
+        assert!(engine.pending.is_empty());
     } else if matches!(end, End::Exit) {
         engine.shutdown().await?;
     } else {
@@ -136,7 +156,11 @@ async fn interrupt(engine: &mut Engine, job: &Job, end: End) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_and_exit_before_the_next_tick_keep_verified_bytes_and_intent() -> Result<()> {
-    for (end, expected) in [(End::Stop, Status::Stopped), (End::Exit, Status::Queued)] {
+    for (end, expected) in [
+        (End::Stop, Status::Stopped),
+        (End::Exit, Status::Queued),
+        (End::PendingRecheckAndExit, Status::Queued),
+    ] {
         let home = tempfile::tempdir()?;
         let mut engine = open(home.path())?;
         let job = add(&mut engine, home.path(), 0).await?;
