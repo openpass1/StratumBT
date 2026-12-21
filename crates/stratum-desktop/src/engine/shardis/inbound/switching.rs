@@ -1,5 +1,5 @@
 //! Two sources disappear while three peers keep using the same download budget.
-use super::super::State;
+use super::super::{State, state::Discovery};
 use super::*;
 use crate::engine::{Running, tests::assert_available};
 use std::{io::ErrorKind, net::SocketAddr, ops::Range, sync::atomic::Ordering};
@@ -35,19 +35,20 @@ async fn closed(peer: TcpStream) -> Result<()> {
     Ok(())
 }
 
-async fn replace(state: &State, address: SocketAddr) -> Result<()> {
+async fn replace(state: &State, address: SocketAddr, fresh: bool) -> Result<()> {
     let mut ticks = interval(Duration::from_millis(10));
     loop {
         ticks.tick().await;
         let snapshot = state.snapshot()?;
         let sources = snapshot.sources.context("missing group counters")?;
-        // Inject the new port only after the previous group has closed.
-        // If a busy runner misses the first backoff, the original listener
-        // is already gone, so another attempt will schedule a new retry.
+        // A busy runner may miss the old peer's entire first backoff.
+        // Its listener is still open, so do not hold up the pending accept.
         if sources.retry_in.is_none() {
+            if !fresh && sources.groups >= 2 {
+                return Ok(());
+            }
             continue;
         }
-        state.extend(&[address]);
         let verified = (PREFIX * BLOCK) as u64;
         assert_eq!(
             (snapshot.peers, snapshot.seeds, sources.connecting),
@@ -60,6 +61,12 @@ async fn replace(state: &State, address: SocketAddr) -> Result<()> {
         let mut have = vec![false; PIECES];
         have[..PREFIX].fill(true);
         assert_eq!(state.pieces(), have);
+        if fresh {
+            // Simulate a delayed tracker reply. Leave a window for the
+            // other three downloads to demonstrate progress before it.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        state.discovery(Discovery::Tracker, Some(&[address]));
         return Ok(());
     }
 }
@@ -72,14 +79,17 @@ async fn source(
     if job.id >= SWITCH {
         return Ok((serve(job, ready).await?, None));
     }
-    // Bind both replacement ports before dropping either original listener.
-    let replacement = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let address = replacement.local_addr()?;
+    // One peer returns at its previous address. The other is replaced
+    // by a new endpoint discovered during the wait.
+    let fresh = job.id == 1;
     let mut map = [0; PIECES / 8];
     map[0] = 0xff << (8 - PREFIX);
     let mut peer = offer_map(&job, &map).await?;
     ready.wait().await;
-    job.listener = replacement;
+    if fresh {
+        job.listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    }
+    let address = job.listener.local_addr()?;
     let unchoked = Instant::now();
     let mut requests = Vec::with_capacity(PIECES + 1);
     peer.write_all(&[0, 0, 0, 1, 1]).await?;
@@ -99,14 +109,17 @@ async fn source(
     }
     let lost = Instant::now();
     peer.shutdown().await?;
-    tokio::try_join!(closed(peer), replace(&state, address))?;
+    tokio::try_join!(closed(peer), replace(&state, address, fresh))?;
 
     let mut peer = offer(&job).await?;
     let resumed = Instant::now();
-    ensure!(
-        resumed - lost >= Duration::from_secs(1),
-        "retry skipped backoff"
-    );
+    if !fresh {
+        ensure!(
+            resumed - lost >= Duration::from_secs(1),
+            "known peer skipped backoff"
+        );
+    }
+    assert_eq!(state.snapshot()?.discovered, if fresh { 2 } else { 1 });
     drop(job.listener);
     peer.write_all(&[0, 0, 0, 1, 1]).await?;
     // One replacement takes longer than a nominal five-job round to answer.
